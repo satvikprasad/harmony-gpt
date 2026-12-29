@@ -1,0 +1,42 @@
+cmake_minimum_required(VERSION 3.24)
+
+# Build with Homebrew LLVM in place of the Xcode toolchain. The unversioned
+# formula is used when installed, otherwise llvm@20. To choose another
+# compiler, pass -DCMAKE_CXX_COMPILER=... on a fresh build directory.
+if(NOT DEFINED CMAKE_CXX_COMPILER AND NOT DEFINED ENV{CXX})
+  foreach(llvm_prefix /opt/homebrew/opt/llvm /opt/homebrew/opt/llvm@20)
+    if(EXISTS ${llvm_prefix}/bin/clang++)
+      set(CMAKE_CXX_COMPILER ${llvm_prefix}/bin/clang++)
+      break()
+    endif()
+  endforeach()
+endif()
+
+project(harmony-gpt LANGUAGES CXX)
+
+# Homebrew clang compiles against its own libc++ headers. Link and run against
+# the matching libc++ too; by default it would pick up the system one.
+cmake_path(GET CMAKE_CXX_COMPILER PARENT_PATH compiler_bin)
+cmake_path(GET compiler_bin PARENT_PATH compiler_prefix)
+if(EXISTS ${compiler_prefix}/lib/c++/libc++.dylib)
+  add_link_options(
+    -L${compiler_prefix}/lib/c++
+    -Wl,-rpath,${compiler_prefix}/lib/c++)
+endif()
+
+set(CMAKE_CXX_STANDARD 23)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+# clangd reads build/compile_commands.json
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+  set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+endif()
+
+add_compile_options(-Wall -Wextra -Wpedantic)
+
+add_subdirectory(src/arena)
+add_subdirectory(src/tensor)
+add_subdirectory(src/model)

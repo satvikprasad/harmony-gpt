@@ -1,0 +1,11 @@
+# clangd reads compile flags from the CMake build tree.
+# Generate it with: cmake -S . -B build
+CompileFlags:
+  CompilationDatabase: build
+---
+# Treat .h files as C++23. Without this clangd parses a header as C whenever
+# it cannot borrow flags from a neighbouring source file.
+If:
+  PathMatch: .*\.h
+CompileFlags:
+  Add: [-xc++, -std=c++23]
