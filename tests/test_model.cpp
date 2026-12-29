@@ -1,7 +1,8 @@
 #include <array>
+#include <cstdint>
 #include <cstdio>
+#include <initializer_list>
 #include <string_view>
-#include <utility>
 
 #include "model/model.h"
 
@@ -11,35 +12,45 @@
 
 namespace {
 
-using Layer = std::pair<std::string_view, LayerSpec>;
+/* a layer with only a name and inputs, which is all build_model reads */
+constexpr LayerSpec layer(
+    std::string_view name,
+    std::array<std::string_view, max_inputs> inputs = {}) {
+  LayerSpec spec{};
+  spec.attrib.name = name;
+  spec.inputs = inputs;
 
-constexpr LayerOp op{};
+  return spec;
+}
 
 // a
 // b <- a
 // c <- a, b
 // d <- c, a, b
-constexpr std::array<Layer, 4> chain{{
-    {"a", {op, {}, 0}},
-    {"b", {op, {"a"}, 1}},
-    {"c", {op, {"a", "b"}, 2}},
-    {"d", {op, {"c", "a", "b"}, 3}},
+constexpr ModelSpec<4> chain{{
+    layer("a"),
+    layer("b", {"a"}),
+    layer("c", {"a", "b"}),
+    layer("d", {"c", "a", "b"}),
 }};
 
 constexpr Model<4> chain_model = build_model(chain);
 
 // one node per layer, in order, with its input count
 static_assert(chain_model.nodes.size() == 4);
-static_assert(chain_model.nodes[0].n_inputs == 0);
-static_assert(chain_model.nodes[1].n_inputs == 1);
-static_assert(chain_model.nodes[2].n_inputs == 2);
-static_assert(chain_model.nodes[3].n_inputs == 3);
+static_assert(input_count(chain_model.nodes[0]) == 0);
+static_assert(input_count(chain_model.nodes[1]) == 1);
+static_assert(input_count(chain_model.nodes[2]) == 2);
+static_assert(input_count(chain_model.nodes[3]) == 3);
 
 // each input name becomes the index of the layer with that name, in the order
-// the inputs were written
+// the inputs were written; unused slots are no_input
+static_assert(chain_model.nodes[0].inputs[0] == no_input);
 static_assert(chain_model.nodes[1].inputs[0] == 0);
+static_assert(chain_model.nodes[1].inputs[1] == no_input);
 static_assert(chain_model.nodes[2].inputs[0] == 0);
 static_assert(chain_model.nodes[2].inputs[1] == 1);
+static_assert(chain_model.nodes[2].inputs[2] == no_input);
 static_assert(chain_model.nodes[3].inputs[0] == 2);
 static_assert(chain_model.nodes[3].inputs[1] == 0);
 static_assert(chain_model.nodes[3].inputs[2] == 1);
@@ -47,8 +58,8 @@ static_assert(chain_model.nodes[3].inputs[2] == 1);
 // every input points at an earlier node, so the model is a DAG
 constexpr bool inputs_point_backwards(Model<4> const& m) {
   for (size_t i = 0; i < 4; ++i) {
-    for (size_t k = 0; k < m.nodes[i].n_inputs; ++k) {
-      if (m.nodes[i].inputs[k] >= i) {
+    for (size_t const input : m.nodes[i].inputs) {
+      if (input != no_input && input >= i) {
         return false;
       }
     }
@@ -58,32 +69,99 @@ constexpr bool inputs_point_backwards(Model<4> const& m) {
 }
 static_assert(inputs_point_backwards(chain_model));
 
+// a node carries its layer's attributes unchanged
+constexpr ModelSpec<1> attributed{{
+    make::param("w", make::shape({3, 5}), make::normal(0.5f)),
+}};
+static_assert(build_model(attributed).nodes[0].spec.name == "w");
+static_assert(build_model(attributed).nodes[0].spec.op == LayerOp::Param);
+static_assert(build_model(attributed).nodes[0].spec.dtype == DType::F32);
+static_assert(build_model(attributed).nodes[0].spec.shape.rank == 2);
+static_assert(build_model(attributed).nodes[0].spec.shape.dims[1] == 5);
+static_assert(build_model(attributed).nodes[0].spec.fill.kind == Fill::Normal);
+static_assert(build_model(attributed).nodes[0].spec.fill.value == 0.5f);
+
 // the same layer may be named twice by one node
-constexpr std::array<Layer, 2> repeated{{
-    {"x", {op, {}, 0}},
-    {"y", {op, {"x", "x"}, 2}},
+constexpr ModelSpec<2> repeated{{
+    layer("x"),
+    layer("y", {"x", "x"}),
 }};
 static_assert(build_model(repeated).nodes[1].inputs[0] == 0);
 static_assert(build_model(repeated).nodes[1].inputs[1] == 0);
 
 // when two layers share a name, an input resolves to the first of them
-constexpr std::array<Layer, 3> duplicate_names{{
-    {"x", {op, {}, 0}},
-    {"x", {op, {}, 0}},
-    {"y", {op, {"x"}, 1}},
+constexpr ModelSpec<3> duplicate_names{{
+    layer("x"),
+    layer("x"),
+    layer("y", {"x"}),
 }};
 static_assert(build_model(duplicate_names).nodes[2].inputs[0] == 0);
 
+// an empty input name is an unused slot, wherever it appears
+constexpr ModelSpec<2> gap{{
+    layer("x"),
+    layer("y", {"", "x"}),
+}};
+static_assert(build_model(gap).nodes[1].inputs[0] == no_input);
+static_assert(build_model(gap).nodes[1].inputs[1] == 0);
+static_assert(input_count(build_model(gap).nodes[1]) == 1);
+
 // no layers at all is a valid, empty model
-constexpr std::array<Layer, 0> none{};
+constexpr ModelSpec<0> none{};
 static_assert(build_model(none).nodes.size() == 0);
 
+/* Makers. */
+
+static_assert(make::shape({}).rank == 0);
+static_assert(make::shape({7, 9}).rank == 2);
+static_assert(
+    make::shape({7, 9}).dims[0] == 7 && make::shape({7, 9}).dims[1] == 9);
+static_assert(make::shape({7, 9}).dims[2] == 0);
+
+static_assert(make::zeros().kind == Fill::Zeros);
+static_assert(make::ones().kind == Fill::Ones);
+static_assert(make::scalar(2.5f).kind == Fill::Scalar);
+static_assert(make::scalar(2.5f).value == 2.5f);
+static_assert(make::normal(0.02f).kind == Fill::Normal);
+static_assert(make::normal(0.02f).value == 0.02f);
+static_assert(make::causal_mask().kind == Fill::CausalMask);
+
+constexpr LayerSpec made_input =
+    make::input("ids", DType::I32, make::shape({4}));
+static_assert(made_input.attrib.op == LayerOp::Input);
+static_assert(made_input.attrib.dtype == DType::I32);
+static_assert(made_input.attrib.fill.kind == Fill::None);
+static_assert(made_input.inputs[0].empty());
+
+constexpr LayerSpec made_constant =
+    make::constant("eps", make::shape({}), make::scalar(1e-5f));
+static_assert(made_constant.attrib.op == LayerOp::Const);
+static_assert(made_constant.attrib.fill.kind == Fill::Scalar);
+
+constexpr LayerSpec made_op =
+    make::op("y", LayerOp::MatMul, {"x", "w"}, make::shape({2, 3}));
+static_assert(made_op.attrib.op == LayerOp::MatMul);
+static_assert(made_op.attrib.name == "y");
+static_assert(made_op.attrib.dtype == DType::F32);
+static_assert(made_op.attrib.fill.kind == Fill::None);
+static_assert(made_op.inputs[0] == "x" && made_op.inputs[1] == "w");
+static_assert(made_op.inputs[2].empty());
+static_assert(made_op.attrib.shape.rank == 2);
+
+// one input, and three
+static_assert(make::op("n", LayerOp::Gelu, {"a"}, {}).inputs[1].empty());
+static_assert(
+    make::op("n", LayerOp::Add, {"a", "b", "c"}, {}).inputs[2] == "c");
+
 // the dummy spec in model.h builds at compile time
-constexpr Model<16> dummy_model = build_model(dummy_spec);
+constexpr auto dummy_model = build_model(dummy_spec);
+
+static_assert(dummy_spec.size() == 63);
+static_assert(dummy_model.nodes.size() == dummy_spec.size());
 
 constexpr size_t index_of(std::string_view name) {
   for (size_t i = 0; i < dummy_spec.size(); ++i) {
-    if (dummy_spec[i].first == name) {
+    if (dummy_spec[i].attrib.name == name) {
       return i;
     }
   }
@@ -95,31 +173,385 @@ constexpr Node const& dummy_node(std::string_view name) {
   return dummy_model.nodes[index_of(name)];
 }
 
-static_assert(dummy_node("tokens").op == LayerOp::Input);
-static_assert(dummy_node("tokens").n_inputs == 0);
+/* true if the named node has this op and exactly these inputs, in order */
+constexpr bool is_node(
+    std::string_view name,
+    LayerOp op,
+    std::initializer_list<std::string_view> inputs) {
+  Node const& node = dummy_node(name);
+  if (node.spec.op != op || input_count(node) != inputs.size()) {
+    return false;
+  }
 
-static_assert(dummy_node("embed").op == LayerOp::Add);
-static_assert(dummy_node("embed").inputs[0] == index_of("tok_emb"));
-static_assert(dummy_node("embed").inputs[1] == index_of("pos_emb"));
+  size_t k = 0;
+  for (std::string_view const input : inputs) {
+    if (node.inputs[k++] != index_of(input)) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+/* how many inputs each op takes */
+constexpr size_t arity(LayerOp op) {
+  switch (op) {
+    case LayerOp::Input:
+    case LayerOp::Param:
+    case LayerOp::Const:
+      return 0;
+    case LayerOp::Transpose:
+    case LayerOp::Rsqrt:
+    case LayerOp::Gelu:
+    case LayerOp::Mean:
+    case LayerOp::Softmax:
+      return 1;
+    case LayerOp::Gather:
+    case LayerOp::MatMul:
+    case LayerOp::Add:
+    case LayerOp::Sub:
+    case LayerOp::Mul:
+    case LayerOp::CrossEntropy:
+      return 2;
+  }
+
+  throw "unknown op";
+}
+
+// every node has the number of inputs its op takes, and no name is repeated
+constexpr bool dummy_is_well_formed() {
+  for (size_t i = 0; i < dummy_spec.size(); ++i) {
+    if (input_count(dummy_model.nodes[i]) !=
+        arity(dummy_model.nodes[i].spec.op)) {
+      return false;
+    }
+    if (dummy_spec[i].attrib.name.empty() ||
+        index_of(dummy_spec[i].attrib.name) != i) {
+      return false;
+    }
+  }
+
+  return true;
+}
+static_assert(dummy_is_well_formed());
+
+constexpr size_t count_of(LayerOp op) {
+  size_t count = 0;
+  for (Node const& node : dummy_model.nodes) {
+    count += node.spec.op == op ? 1 : 0;
+  }
+
+  return count;
+}
+
+// 3 inputs, 3 constants; parameters: 2 embedding tables, 2 per layer norm,
+// 5 in attention, 4 in the feed-forward, 1 head
+static_assert(count_of(LayerOp::Input) == 3);
+static_assert(count_of(LayerOp::Const) == 3);
+static_assert(count_of(LayerOp::Param) == 16);
+// q, k, v, scores, mixed, attention projection, two in the mlp, the head
+static_assert(count_of(LayerOp::MatMul) == 9);
+static_assert(count_of(LayerOp::Softmax) == 1);
+static_assert(count_of(LayerOp::Gelu) == 1);
+static_assert(count_of(LayerOp::CrossEntropy) == 1);
+
+// only leaves state a dtype: the three id inputs are integers and every
+// other leaf is a float
+constexpr bool dummy_dtypes_are_right() {
+  for (size_t i = 0; i < dummy_spec.size(); ++i) {
+    LayerAttributes const& attrib = dummy_spec[i].attrib;
+    if (input_count(dummy_model.nodes[i]) > 0) {
+      continue;
+    }
+
+    std::string_view const name = attrib.name;
+    bool const is_id =
+        name == "tokens" || name == "targets" || name == "positions";
+    if (attrib.dtype != (is_id ? DType::I32 : DType::F32)) {
+      return false;
+    }
+  }
+
+  return true;
+}
+static_assert(dummy_dtypes_are_right());
+static_assert(dummy_spec[index_of("tokens")].attrib.dtype == DType::I32);
+static_assert(dummy_spec[index_of("wte")].attrib.dtype == DType::F32);
+
+// Fills: an input is supplied from outside and a computed value is produced
+// by its op, so neither has one; every parameter and constant does.
+constexpr bool dummy_fills_are_right() {
+  for (LayerSpec const& layer : dummy_spec) {
+    LayerAttributes const& attrib = layer.attrib;
+    bool const needs_fill =
+        attrib.op == LayerOp::Param || attrib.op == LayerOp::Const;
+    if ((attrib.fill.kind != Fill::None) != needs_fill) {
+      return false;
+    }
+  }
+
+  return true;
+}
+static_assert(dummy_fills_are_right());
+
+constexpr FillSpec const& fill_of(std::string_view name) {
+  return dummy_spec[index_of(name)].attrib.fill;
+}
+
+// weights are small random values, biases zero, layer-norm gains one
+static_assert(fill_of("wte").kind == Fill::Normal);
+static_assert(fill_of("wte").value == 0.02f);
+static_assert(fill_of("attn.wq").kind == Fill::Normal);
+static_assert(fill_of("mlp.w_fc").kind == Fill::Normal);
+static_assert(fill_of("w_head").kind == Fill::Normal);
+static_assert(fill_of("attn.bo").kind == Fill::Zeros);
+static_assert(fill_of("mlp.b_fc").kind == Fill::Zeros);
+static_assert(fill_of("ln_1.bias").kind == Fill::Zeros);
+static_assert(fill_of("ln_1.gain").kind == Fill::Ones);
+static_assert(fill_of("ln_2.gain").kind == Fill::Ones);
+
+// the constants: epsilon, 1 / sqrt(width) with width 16, and the mask
+static_assert(fill_of("ln_eps").kind == Fill::Scalar);
+static_assert(fill_of("ln_eps").value == 1e-5f);
+static_assert(fill_of("attn_scale").kind == Fill::Scalar);
+static_assert(
+    fill_of("attn_scale").value * fill_of("attn_scale").value * 16.0f == 1.0f);
+static_assert(fill_of("causal_mask").kind == Fill::CausalMask);
+
+static_assert(fill_of("tokens").kind == Fill::None);
+static_assert(fill_of("loss").kind == Fill::None);
+
+// the nodes built from the spec carry the same attributes
+static_assert(dummy_node("wte").spec.fill.kind == Fill::Normal);
+static_assert(dummy_node("tokens").spec.dtype == DType::I32);
+static_assert(dummy_node("logits").spec.name == "logits");
+static_assert(dummy_node("logits").spec.shape.rank == 3);
+
+/* Shape checking. For every node that is computed, the shape written in the
+   spec must be the shape its op produces from its inputs' shapes. */
+
+constexpr ShapeSpec const& shape_of(size_t node) {
+  return dummy_spec[node].attrib.shape;
+}
+
+constexpr bool same_shape(ShapeSpec const& a, ShapeSpec const& b) {
+  return a.rank == b.rank && a.dims == b.dims;
+}
+
+constexpr ShapeSpec make_shape(std::initializer_list<uint32_t> dims) {
+  ShapeSpec s{};
+  for (uint32_t const dim : dims) {
+    s.dims[s.rank++] = dim;
+  }
+
+  return s;
+}
+
+/* a with its last `drop` axes removed */
+constexpr ShapeSpec leading(ShapeSpec const& a, uint32_t drop) {
+  ShapeSpec s{};
+  for (uint32_t k = 0; k + drop < a.rank; ++k) {
+    s.dims[s.rank++] = a.dims[k];
+  }
+
+  return s;
+}
+
+constexpr ShapeSpec append(ShapeSpec s, std::initializer_list<uint32_t> dims) {
+  for (uint32_t const dim : dims) {
+    s.dims[s.rank++] = dim;
+  }
+
+  return s;
+}
+
+/* shapes lined up from the right; sizes must match or one of them be 1 */
+constexpr ShapeSpec broadcast(ShapeSpec const& a, ShapeSpec const& b) {
+  ShapeSpec s{};
+  s.rank = a.rank > b.rank ? a.rank : b.rank;
+
+  for (uint32_t k = 0; k < s.rank; ++k) {
+    uint32_t const da = k < a.rank ? a.dims[a.rank - 1 - k] : 1;
+    uint32_t const db = k < b.rank ? b.dims[b.rank - 1 - k] : 1;
+    if (da != db && da != 1 && db != 1) {
+      throw "shapes cannot be broadcast together";
+    }
+
+    s.dims[s.rank - 1 - k] = da == 1 ? db : da;
+  }
+
+  return s;
+}
+
+/* the shape a node's op produces from the shapes of its inputs */
+constexpr ShapeSpec infer_shape(Node const& node) {
+  ShapeSpec const a =
+      input_count(node) > 0 ? shape_of(node.inputs[0]) : ShapeSpec{};
+  ShapeSpec const b =
+      input_count(node) > 1 ? shape_of(node.inputs[1]) : ShapeSpec{};
+
+  switch (node.spec.op) {
+    case LayerOp::Input:
+    case LayerOp::Param:
+    case LayerOp::Const:
+      throw "a leaf has no inputs to infer its shape from";
+
+    case LayerOp::Gather:
+      // (table (rows, width), indices) gives indices' shape plus width
+      if (a.rank != 2) {
+        throw "Gather: table must have rank 2";
+      }
+      return append(b, {a.dims[1]});
+
+    case LayerOp::Transpose:
+      if (a.rank < 2) {
+        throw "Transpose: needs rank 2 or more";
+      }
+      return append(leading(a, 2), {a.dims[a.rank - 1], a.dims[a.rank - 2]});
+
+    case LayerOp::MatMul:
+      // (..., n, k) x (..., k, m) gives (..., n, m), leading axes broadcast
+      if (a.rank < 2 || b.rank < 2) {
+        throw "MatMul: needs rank 2 or more";
+      }
+      if (a.dims[a.rank - 1] != b.dims[b.rank - 2]) {
+        throw "MatMul: columns of a do not match rows of b";
+      }
+      return append(
+          broadcast(leading(a, 2), leading(b, 2)),
+          {a.dims[a.rank - 2], b.dims[b.rank - 1]});
+
+    case LayerOp::Add:
+    case LayerOp::Sub:
+    case LayerOp::Mul:
+      return broadcast(a, b);
+
+    case LayerOp::Rsqrt:
+    case LayerOp::Gelu:
+    case LayerOp::Softmax:
+      return a;
+
+    case LayerOp::Mean:
+      if (a.rank < 1) {
+        throw "Mean: needs rank 1 or more";
+      }
+      return append(leading(a, 1), {1});
+
+    case LayerOp::CrossEntropy:
+      // logits (..., classes) against targets (...) gives a scalar
+      if (a.rank < 1 || !same_shape(leading(a, 1), b)) {
+        throw "CrossEntropy: targets must have the logits' leading shape";
+      }
+      return ShapeSpec{};
+  }
+
+  throw "unknown op";
+}
+
+constexpr bool dummy_shapes_are_consistent() {
+  for (size_t i = 0; i < dummy_spec.size(); ++i) {
+    Node const& node = dummy_model.nodes[i];
+    ShapeSpec const& declared = shape_of(i);
+
+    // a rank within bounds, real sizes inside it and zeros after it
+    if (declared.rank > max_rank) {
+      return false;
+    }
+    for (uint32_t k = 0; k < max_rank; ++k) {
+      if ((declared.dims[k] != 0) != (k < declared.rank)) {
+        return false;
+      }
+    }
+
+    if (input_count(node) > 0 && !same_shape(declared, infer_shape(node))) {
+      return false;
+    }
+  }
+
+  return true;
+}
+static_assert(dummy_shapes_are_consistent());
+
+// a few shapes spelled out, with B = 2, T = 8, C = 16, H = 64, V = 32
+static_assert(same_shape(shape_of(index_of("tokens")), make_shape({2, 8})));
+static_assert(same_shape(shape_of(index_of("wte")), make_shape({32, 16})));
+static_assert(same_shape(shape_of(index_of("embed")), make_shape({2, 8, 16})));
+static_assert(
+    same_shape(shape_of(index_of("ln_1.var")), make_shape({2, 8, 1})));
+static_assert(
+    same_shape(shape_of(index_of("attn.k_t")), make_shape({2, 16, 8})));
+static_assert(
+    same_shape(shape_of(index_of("attn.weights")), make_shape({2, 8, 8})));
+static_assert(
+    same_shape(shape_of(index_of("mlp.act")), make_shape({2, 8, 64})));
+static_assert(same_shape(shape_of(index_of("logits")), make_shape({2, 8, 32})));
+static_assert(same_shape(shape_of(index_of("loss")), make_shape({})));
+
+// the checker itself rejects a wrong shape: transposing k must not give k's
+// own shape back
+static_assert(!same_shape(
+    infer_shape(dummy_node("attn.k_t")),
+    shape_of(index_of("attn.k"))));
+
+// embeddings look up a table by the ids, then are summed
+static_assert(is_node("tok_emb", LayerOp::Gather, {"wte", "tokens"}));
+static_assert(is_node("pos_emb", LayerOp::Gather, {"wpe", "positions"}));
+static_assert(is_node("embed", LayerOp::Add, {"tok_emb", "pos_emb"}));
+
+// layer norm: (x - mean) / sqrt(var + eps) * gain + bias
+static_assert(is_node("ln_1.mean", LayerOp::Mean, {"embed"}));
+static_assert(is_node("ln_1.centered", LayerOp::Sub, {"embed", "ln_1.mean"}));
+static_assert(
+    is_node("ln_1.squared", LayerOp::Mul, {"ln_1.centered", "ln_1.centered"}));
+static_assert(is_node("ln_1.var", LayerOp::Mean, {"ln_1.squared"}));
+static_assert(is_node("ln_1.var_eps", LayerOp::Add, {"ln_1.var", "ln_eps"}));
+static_assert(is_node("ln_1.inv_std", LayerOp::Rsqrt, {"ln_1.var_eps"}));
+static_assert(
+    is_node("ln_1.normed", LayerOp::Mul, {"ln_1.centered", "ln_1.inv_std"}));
+static_assert(
+    is_node("ln_1.scaled", LayerOp::Mul, {"ln_1.normed", "ln_1.gain"}));
+static_assert(is_node("ln_1", LayerOp::Add, {"ln_1.scaled", "ln_1.bias"}));
+
+// the second layer norm has the same shape, over the first residual
+static_assert(is_node("ln_2.mean", LayerOp::Mean, {"resid_1"}));
+static_assert(is_node("ln_2", LayerOp::Add, {"ln_2.scaled", "ln_2.bias"}));
+
+// attention: softmax(q k^T * scale + mask) v, then a projection
+static_assert(is_node("attn.q", LayerOp::MatMul, {"ln_1", "attn.wq"}));
+static_assert(is_node("attn.k", LayerOp::MatMul, {"ln_1", "attn.wk"}));
+static_assert(is_node("attn.v", LayerOp::MatMul, {"ln_1", "attn.wv"}));
+static_assert(is_node("attn.k_t", LayerOp::Transpose, {"attn.k"}));
+static_assert(is_node("attn.scores", LayerOp::MatMul, {"attn.q", "attn.k_t"}));
+static_assert(
+    is_node("attn.scaled", LayerOp::Mul, {"attn.scores", "attn_scale"}));
+static_assert(
+    is_node("attn.masked", LayerOp::Add, {"attn.scaled", "causal_mask"}));
+static_assert(is_node("attn.weights", LayerOp::Softmax, {"attn.masked"}));
+static_assert(
+    is_node("attn.mixed", LayerOp::MatMul, {"attn.weights", "attn.v"}));
+static_assert(is_node("attn.proj", LayerOp::MatMul, {"attn.mixed", "attn.wo"}));
+static_assert(is_node("attn", LayerOp::Add, {"attn.proj", "attn.bo"}));
 
 // both residual connections reach back past the sub-block they skip
-static_assert(dummy_node("resid_1").inputs[0] == index_of("embed"));
-static_assert(dummy_node("resid_1").inputs[1] == index_of("attn"));
-static_assert(dummy_node("resid_2").inputs[0] == index_of("resid_1"));
-static_assert(dummy_node("resid_2").inputs[1] == index_of("mlp_proj"));
+static_assert(is_node("resid_1", LayerOp::Add, {"embed", "attn"}));
+static_assert(is_node("resid_2", LayerOp::Add, {"resid_1", "mlp.proj"}));
 
-static_assert(dummy_node("mlp_act").op == LayerOp::Gelu);
-static_assert(dummy_node("mlp_act").inputs[0] == index_of("mlp_fc"));
+// feed-forward: affine, GELU, affine
+static_assert(is_node("mlp.fc_mm", LayerOp::MatMul, {"ln_2", "mlp.w_fc"}));
+static_assert(is_node("mlp.fc", LayerOp::Add, {"mlp.fc_mm", "mlp.b_fc"}));
+static_assert(is_node("mlp.act", LayerOp::Gelu, {"mlp.fc"}));
+static_assert(
+    is_node("mlp.proj_mm", LayerOp::MatMul, {"mlp.act", "mlp.w_proj"}));
+static_assert(is_node("mlp.proj", LayerOp::Add, {"mlp.proj_mm", "mlp.b_proj"}));
 
 // the loss is last and reads the logits and an input declared at the start
-static_assert(index_of("loss") == 15);
-static_assert(dummy_node("loss").op == LayerOp::CrossEntropy);
-static_assert(dummy_node("loss").inputs[0] == index_of("logits"));
-static_assert(dummy_node("loss").inputs[1] == index_of("targets"));
+static_assert(is_node("logits", LayerOp::MatMul, {"resid_2", "w_head"}));
+static_assert(is_node("loss", LayerOp::CrossEntropy, {"logits", "targets"}));
+static_assert(index_of("loss") == dummy_spec.size() - 1);
 
 /* true if build_model rejects these layers by throwing */
 template <size_t N>
-bool rejects(std::array<Layer, N> const& layers) {
+bool rejects(ModelSpec<N> const& layers) {
   try {
     build_model(layers);
   } catch (char const*) {
@@ -143,53 +575,29 @@ int main() {
   Model<4> const at_run_time = build_model(chain);
   bool same = true;
   for (size_t i = 0; i < 4; ++i) {
-    same =
-        same && at_run_time.nodes[i].n_inputs == chain_model.nodes[i].n_inputs;
-    for (size_t k = 0; k < chain_model.nodes[i].n_inputs; ++k) {
-      same = same &&
-          at_run_time.nodes[i].inputs[k] == chain_model.nodes[i].inputs[k];
-    }
+    same = same && at_run_time.nodes[i].inputs == chain_model.nodes[i].inputs;
+    same = same &&
+        at_run_time.nodes[i].spec.name == chain_model.nodes[i].spec.name;
   }
   check(same, "run-time result matches compile-time result");
 
   check(
-      rejects(
-          std::array<Layer, 2>{{
-              {"a", {op, {}, 0}},
-              {"b", {op, {"missing"}, 1}},
-          }}),
+      rejects(ModelSpec<2>{{layer("a"), layer("b", {"missing"})}}),
       "rejects an input that names no layer");
 
   check(
-      rejects(
-          std::array<Layer, 2>{{
-              {"a", {op, {"b"}, 1}},
-              {"b", {op, {}, 0}},
-          }}),
+      rejects(ModelSpec<2>{{layer("a", {"b"}), layer("b")}}),
       "rejects an input that names a later layer");
 
   check(
-      rejects(
-          std::array<Layer, 1>{{
-              {"a", {op, {"a"}, 1}},
-          }}),
+      rejects(ModelSpec<1>{{layer("a", {"a"})}}),
       "rejects a layer that names itself");
 
   check(
-      rejects(
-          std::array<Layer, 2>{{
-              {"a", {op, {}, 0}},
-              {"b", {op, {"a", ""}, 2}},
-          }}),
-      "rejects an empty input name that is counted in n_inputs");
-
-  check(
-      !rejects(
-          std::array<Layer, 2>{{
-              {"a", {op, {}, 0}},
-              {"b", {op, {"a"}, 1}},
-          }}),
+      !rejects(ModelSpec<2>{{layer("a"), layer("b", {"a"})}}),
       "accepts a valid pair of layers");
+
+  check(!rejects(dummy_spec), "accepts the dummy spec at run time");
 
   return failures == 0 ? 0 : 1;
 }

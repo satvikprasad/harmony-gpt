@@ -51,3 +51,21 @@ add_subdirectory(src/model)
 
 enable_testing()
 add_subdirectory(tests)
+
+# Removes unused #includes from every source and header:
+#   cmake --build build --target fix-includes
+# clang-format cannot do this; it only sorts includes.
+find_program(CLANG_INCLUDE_CLEANER clang-include-cleaner HINTS ${compiler_bin})
+if(CLANG_INCLUDE_CLEANER)
+  file(GLOB_RECURSE fix_includes_files CONFIGURE_DEPENDS
+    ${PROJECT_SOURCE_DIR}/src/*.h
+    ${PROJECT_SOURCE_DIR}/src/*.cpp
+    ${PROJECT_SOURCE_DIR}/tests/*.h
+    ${PROJECT_SOURCE_DIR}/tests/*.cpp)
+
+  add_custom_target(fix-includes
+    COMMAND ${CLANG_INCLUDE_CLEANER}
+            -p ${CMAKE_BINARY_DIR} --edit --disable-insert ${fix_includes_files}
+    COMMENT "Removing unused #includes"
+    VERBATIM)
+endif()
