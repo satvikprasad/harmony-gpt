@@ -20,6 +20,17 @@ enum DType {
   I32,
 };
 
+constexpr size_t dtype_size(DType dtype) {
+  switch (dtype) {
+    case DType::F32:
+      return sizeof(float);
+    case DType::I32:
+      return sizeof(int32_t);
+  }
+
+  throw "unknown dtype.";
+}
+
 // DAG where nodes are ops, edges are tensors between them (dataflow), and each
 // node owns its output tensor
 enum class LayerOp {
@@ -61,6 +72,19 @@ struct LayerAttributes {
   FillSpec fill{};
   std::string_view name = "";
 };
+
+constexpr size_t element_count(ShapeSpec const& shape) {
+  size_t count = 1;
+  for (uint32_t k = 0; k < shape.rank; ++k) {
+    count *= shape.dims[k];
+  }
+
+  return count;
+}
+
+constexpr size_t tensor_size(LayerAttributes const& attrib) {
+  return element_count(attrib.shape) * dtype_size(attrib.dtype);
+}
 
 struct LayerSpec {
   LayerAttributes attrib{};

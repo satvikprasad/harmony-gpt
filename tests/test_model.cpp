@@ -5,6 +5,7 @@
 #include <string_view>
 
 #include "model/model.h"
+#include "model/planner.h"
 
 /* Tests for build_model. The compile-time cases are static_asserts, so they
    are checked by building this file. The failure cases run in main, because a
@@ -254,6 +255,20 @@ static_assert(count_of(LayerOp::MatMul) == 9);
 static_assert(count_of(LayerOp::Softmax) == 1);
 static_assert(count_of(LayerOp::Gelu) == 1);
 static_assert(count_of(LayerOp::CrossEntropy) == 1);
+
+static_assert(dtype_size(DType::F32) == 4);
+static_assert(dtype_size(DType::I32) == 4);
+
+static_assert(element_count(make::shape({})) == 1);
+static_assert(element_count(make::shape({7})) == 7);
+static_assert(element_count(make::shape({2, 3, 4})) == 24);
+static_assert(element_count(make::shape({2, 0, 4})) == 0);
+
+static_assert(tensor_size(dummy_spec[index_of("wte")].attrib) == 32 * 16 * 4);
+static_assert(tensor_size(dummy_spec[index_of("tokens")].attrib) == 2 * 8 * 4);
+static_assert(
+    tensor_size(dummy_spec[index_of("logits")].attrib) == 2 * 8 * 32 * 4);
+static_assert(tensor_size(dummy_spec[index_of("loss")].attrib) == 4);
 
 // only leaves state a dtype: the three id inputs are integers and every
 // other leaf is a float
@@ -548,6 +563,58 @@ static_assert(is_node("mlp.proj", LayerOp::Add, {"mlp.proj_mm", "mlp.b_proj"}));
 static_assert(is_node("logits", LayerOp::MatMul, {"resid_2", "w_head"}));
 static_assert(is_node("loss", LayerOp::CrossEntropy, {"logits", "targets"}));
 static_assert(index_of("loss") == dummy_spec.size() - 1);
+
+constexpr auto dummy_plan = plan(dummy_model);
+
+static_assert(dummy_plan.size() == dummy_spec.size());
+
+constexpr Location const& location_of(std::string_view name) {
+  return dummy_plan[index_of(name)];
+}
+
+constexpr bool dummy_plan_is_sound() {
+  for (size_t i = 0; i < dummy_plan.size(); ++i) {
+    Location const& loc = dummy_plan[i];
+    if (loc.reg != region_of(dummy_model.nodes[i].spec.op) ||
+        loc.reg == Region::None || loc.offset % tensor_align != 0) {
+      return false;
+    }
+
+    for (size_t j = 0; j < i; ++j) {
+      Location const& other = dummy_plan[j];
+      size_t const other_end =
+          other.offset + tensor_size(dummy_model.nodes[j].spec);
+      if (other.reg == loc.reg && other_end > loc.offset) {
+        return false;
+      }
+    }
+  }
+
+  return true;
+}
+static_assert(dummy_plan_is_sound());
+
+static_assert(location_of("tokens").reg == Region::Inp);
+static_assert(location_of("tokens").offset == 0);
+static_assert(location_of("targets").offset == 64);
+static_assert(location_of("positions").offset == 128);
+
+static_assert(location_of("ln_eps").reg == Region::Const);
+static_assert(location_of("ln_eps").offset == 0);
+static_assert(location_of("attn_scale").offset == 64);
+static_assert(location_of("causal_mask").offset == 128);
+
+static_assert(location_of("wte").reg == Region::Wgt);
+static_assert(location_of("wte").offset == 0);
+static_assert(location_of("wpe").offset == 2048);
+static_assert(location_of("ln_1.gain").offset == 2560);
+static_assert(location_of("ln_1.bias").offset == 2624);
+
+static_assert(location_of("tok_emb").reg == Region::Actvt);
+static_assert(location_of("tok_emb").offset == 0);
+static_assert(location_of("pos_emb").offset == 1024);
+static_assert(location_of("embed").offset == 1536);
+static_assert(location_of("loss").reg == Region::Actvt);
 
 /* true if build_model rejects these layers by throwing */
 template <size_t N>
