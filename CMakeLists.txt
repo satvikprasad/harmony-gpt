@@ -12,6 +12,14 @@ if(NOT DEFINED CMAKE_CXX_COMPILER AND NOT DEFINED ENV{CXX})
   endforeach()
 endif()
 
+# Keep Apple's archive tools. CMake would otherwise pair Homebrew clang with
+# llvm-ranlib, which rewrites static libraries in a format Apple's linker
+# rejects.
+if(CMAKE_HOST_APPLE)
+  set(CMAKE_AR /usr/bin/ar CACHE FILEPATH "Archiver")
+  set(CMAKE_RANLIB /usr/bin/ranlib CACHE FILEPATH "Archive indexer")
+endif()
+
 project(harmony-gpt LANGUAGES CXX)
 
 # Homebrew clang compiles against its own libc++ headers. Link and run against
@@ -40,3 +48,6 @@ add_compile_options(-Wall -Wextra -Wpedantic)
 add_subdirectory(src/arena)
 add_subdirectory(src/tensor)
 add_subdirectory(src/model)
+
+enable_testing()
+add_subdirectory(tests)
