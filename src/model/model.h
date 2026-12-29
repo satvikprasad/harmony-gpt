@@ -10,51 +10,50 @@
 #include <initializer_list>
 #include <string_view>
 
+inline constexpr size_t max_rank = 4;
+inline constexpr size_t max_inputs = 3;
+
+inline constexpr size_t no_input = static_cast<size_t>(-1);
+
 enum DType {
   F32,
-  I32, // integer ids: tokens, targets, positions
+  I32,
 };
 
 // DAG where nodes are ops, edges are tensors between them (dataflow), and each
 // node owns its output tensor
 enum class LayerOp {
-  // leaves
-  Input, // a value supplied from outside: token ids, targets, positions
-  Param, // a learned tensor
-  Const, // a fixed tensor: a scale factor, an epsilon, the causal mask
+  Input,
+  Param,
+  Const,
 
-  // structure
-  Gather, // rows of a table picked out by integer indices: (table, indices)
-  Transpose, // swap the last two axes
-  MatMul, // matrix product over the last two axes: (a, b)
+  Gather,
+  Transpose,
+  MatMul,
 
-  // elementwise, with broadcasting
-  Add, // (a, b)
-  Sub, // (a, b)
-  Mul, // (a, b)
-  Rsqrt, // 1 / sqrt(a)
+  Add,
+  Sub,
+  Mul,
+  Rsqrt,
   Gelu,
 
-  // over the last axis
-  Mean, // the axis is kept with size 1
+  Mean,
   Softmax,
-  CrossEntropy, // mean loss of (logits, integer targets)
+  CrossEntropy,
 };
 
-inline constexpr size_t max_rank = 4;
+enum class Fill { None, Zeros, Ones, Scalar, Normal, CausalMask };
+
 struct ShapeSpec {
   std::array<uint32_t, max_rank> dims{};
   uint32_t rank = 0;
 };
-
-enum class Fill { None, Zeros, Ones, Scalar, Normal, CausalMask };
 
 struct FillSpec {
   Fill kind = Fill::None;
   float value = 0.0f; // the scalar, or the std dev for Normal
 };
 
-inline constexpr size_t max_inputs = 3;
 struct LayerAttributes {
   LayerOp op = LayerOp::Input;
   ShapeSpec shape;
@@ -68,13 +67,18 @@ struct LayerSpec {
   std::array<std::string_view, max_inputs> inputs;
 };
 
-// marks an unused entry of Node::inputs
-inline constexpr size_t no_input = static_cast<size_t>(-1);
+template <size_t N>
+using ModelSpec = std::array<LayerSpec, N>;
 
 struct Node {
   LayerAttributes spec;
 
   std::array<size_t, max_inputs> inputs{no_input, no_input, no_input};
+};
+
+template <size_t N>
+struct Model {
+  std::array<Node, N> nodes;
 };
 
 constexpr size_t input_count(Node const& node) {
@@ -87,17 +91,37 @@ constexpr size_t input_count(Node const& node) {
 }
 
 template <size_t N>
-struct Model {
-  std::array<Node, N> nodes;
-};
+constexpr Model<N> build_model(ModelSpec<N> const& layers) {
+  Model<N> m{};
 
-template <size_t N>
-using ModelSpec = std::array<LayerSpec, N>;
+  for (size_t i = 0; i < N; ++i) {
+    LayerSpec const& layer = layers[i];
+    Node& n = m.nodes[i];
+    n.spec = layer.attrib;
 
-// Makers: small functions for writing a spec one row at a time.
+    for (size_t k = 0; k < max_inputs; ++k) {
+      std::string_view const input_name = layer.inputs[k];
+      n.inputs[k] = no_input;
+      if (input_name.empty()) {
+        continue;
+      }
+
+      for (size_t j = 0; j < i; ++j) {
+        if (layers[j].attrib.name == input_name) {
+          n.inputs[k] = j;
+          break;
+        }
+      }
+
+      if (n.inputs[k] == no_input)
+        throw "input layer must resolve to an index.";
+    }
+  }
+
+  return m;
+}
+
 namespace make {
-
-// a shape from its dimensions; the rank is the number given
 constexpr ShapeSpec shape(std::initializer_list<uint32_t> dims) {
   if (dims.size() > max_rank)
     throw "shape has more than max_rank dimensions.";
@@ -110,7 +134,6 @@ constexpr ShapeSpec shape(std::initializer_list<uint32_t> dims) {
   return s;
 }
 
-// fills
 constexpr FillSpec zeros() {
   return {Fill::Zeros, 0.0f};
 }
@@ -127,46 +150,41 @@ constexpr FillSpec causal_mask() {
   return {Fill::CausalMask, 0.0f};
 }
 
-// leaves: a leaf states its dtype and, unless it is an input, how it is filled
-constexpr LayerSpec
-leaf(std::string_view name, LayerOp op, DType dtype, ShapeSpec s, FillSpec f) {
+constexpr LayerSpec layer(
+    std::string_view name,
+    LayerOp kind,
+    DType dtype,
+    ShapeSpec s,
+    FillSpec f,
+    std::array<std::string_view, max_inputs> inputs) {
   return {
-      .attrib = {.op = op, .shape = s, .dtype = dtype, .fill = f, .name = name},
-      .inputs = {},
+      .attrib =
+          {.op = kind, .shape = s, .dtype = dtype, .fill = f, .name = name},
+      .inputs = inputs,
   };
 }
+
 constexpr LayerSpec input(std::string_view name, DType dtype, ShapeSpec s) {
-  return leaf(name, LayerOp::Input, dtype, s, {});
+  return layer(name, LayerOp::Input, dtype, s, {}, {});
 }
 constexpr LayerSpec param(std::string_view name, ShapeSpec s, FillSpec f) {
-  return leaf(name, LayerOp::Param, DType::F32, s, f);
+  return layer(name, LayerOp::Param, DType::F32, s, f, {});
 }
 constexpr LayerSpec constant(std::string_view name, ShapeSpec s, FillSpec f) {
-  return leaf(name, LayerOp::Const, DType::F32, s, f);
+  return layer(name, LayerOp::Const, DType::F32, s, f, {});
 }
 
-// a computed value: kind is the op, inputs the names of the layers it reads.
-// The output has no fill, and takes its dtype from its inputs.
 constexpr LayerSpec op(
     std::string_view name,
     LayerOp kind,
     std::array<std::string_view, max_inputs> inputs,
     ShapeSpec s) {
-  return {
-      .attrib =
-          {.op = kind,
-           .shape = s,
-           .dtype = DType::F32,
-           .fill = {},
-           .name = name},
-      .inputs = inputs,
-  };
+  return layer(name, kind, DType::F32, s, {}, inputs);
 }
 
 } // namespace make
 
-// A one-block, single-head GPT from token ids to a loss, written out in
-// single-kernel ops. The array size is deduced from the rows.
+namespace {
 constexpr auto make_dummy_spec() {
   using namespace make;
 
@@ -176,29 +194,23 @@ constexpr auto make_dummy_spec() {
   constexpr uint32_t H = 4 * C; // feed-forward width
   constexpr uint32_t V = 32; // vocabulary size
 
-  // weights start as small random values; biases use zeros(), gains ones()
   constexpr FillSpec weight = normal(0.02f);
 
   return std::to_array<LayerSpec>({
-      // inputs to the model
       input("tokens", DType::I32, shape({B, T})),
       input("targets", DType::I32, shape({B, T})),
       input("positions", DType::I32, shape({T})),
 
-      // fixed values
       constant("ln_eps", shape({}), scalar(1e-5f)),
-      // 1 / sqrt(C); update it if C changes
       constant("attn_scale", shape({}), scalar(0.25f)),
       constant("causal_mask", shape({T, T}), causal_mask()),
 
-      // token and position embeddings, summed
       param("wte", shape({V, C}), weight),
       param("wpe", shape({T, C}), weight),
       op("tok_emb", LayerOp::Gather, {"wte", "tokens"}, shape({B, T, C})),
       op("pos_emb", LayerOp::Gather, {"wpe", "positions"}, shape({T, C})),
       op("embed", LayerOp::Add, {"tok_emb", "pos_emb"}, shape({B, T, C})),
 
-      // layer norm of embed: (x - mean) / sqrt(var + eps) * gain + bias
       param("ln_1.gain", shape({C}), ones()),
       param("ln_1.bias", shape({C}), zeros()),
       op("ln_1.mean", LayerOp::Mean, {"embed"}, shape({B, T, 1})),
@@ -226,8 +238,6 @@ constexpr auto make_dummy_spec() {
          shape({B, T, C})),
       op("ln_1", LayerOp::Add, {"ln_1.scaled", "ln_1.bias"}, shape({B, T, C})),
 
-      // single-head causal self-attention over ln_1:
-      // softmax(q k^T * scale + mask) v, then an output projection
       param("attn.wq", shape({C, C}), weight),
       param("attn.wk", shape({C, C}), weight),
       param("attn.wv", shape({C, C}), weight),
@@ -260,10 +270,8 @@ constexpr auto make_dummy_spec() {
          shape({B, T, C})),
       op("attn", LayerOp::Add, {"attn.proj", "attn.bo"}, shape({B, T, C})),
 
-      // residual connection around attention
       op("resid_1", LayerOp::Add, {"embed", "attn"}, shape({B, T, C})),
 
-      // layer norm of resid_1
       param("ln_2.gain", shape({C}), ones()),
       param("ln_2.bias", shape({C}), zeros()),
       op("ln_2.mean", LayerOp::Mean, {"resid_1"}, shape({B, T, 1})),
@@ -291,7 +299,6 @@ constexpr auto make_dummy_spec() {
          shape({B, T, C})),
       op("ln_2", LayerOp::Add, {"ln_2.scaled", "ln_2.bias"}, shape({B, T, C})),
 
-      // feed-forward: two affine maps with a GELU between
       param("mlp.w_fc", shape({C, H}), weight),
       param("mlp.b_fc", shape({H}), zeros()),
       op("mlp.fc_mm", LayerOp::MatMul, {"ln_2", "mlp.w_fc"}, shape({B, T, H})),
@@ -308,44 +315,14 @@ constexpr auto make_dummy_spec() {
          {"mlp.proj_mm", "mlp.b_proj"},
          shape({B, T, C})),
 
-      // residual connection around the feed-forward
       op("resid_2", LayerOp::Add, {"resid_1", "mlp.proj"}, shape({B, T, C})),
 
-      // output head and loss
       param("w_head", shape({C, V}), weight),
       op("logits", LayerOp::MatMul, {"resid_2", "w_head"}, shape({B, T, V})),
       op("loss", LayerOp::CrossEntropy, {"logits", "targets"}, shape({})),
   });
 }
 
-inline constexpr auto dummy_spec = make_dummy_spec();
-template <size_t N>
-constexpr Model<N> build_model(ModelSpec<N> const& layers) {
-  Model<N> m{};
+constexpr auto dummy_spec = make_dummy_spec();
 
-  for (size_t i = 0; i < N; ++i) {
-    LayerSpec const& layer = layers[i];
-    Node& n = m.nodes[i];
-    n.spec = layer.attrib;
-
-    for (size_t k = 0; k < max_inputs; ++k) {
-      std::string_view const input_name = layer.inputs[k];
-      n.inputs[k] = no_input;
-      if (input_name.empty()) {
-        continue;
-      }
-
-      for (size_t j = 0; j < i; ++j) {
-        if (layers[j].attrib.name == input_name) {
-          n.inputs[k] = j;
-          break;
-        }
-      }
-
-      if (n.inputs[k] == no_input)
-        throw "input layer must resolve to an index.";
-    }
-  }
-
-  return m;
-}
+} // namespace
