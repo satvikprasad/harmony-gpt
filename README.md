@@ -26,26 +26,61 @@ ctest --test-dir build
 The backend is chosen when configuring, with `-DHARMONY_BACKEND=cpu` (the
 default) or `-DHARMONY_BACKEND=metal`. The Metal kernels are still stubs.
 
-## Train
+## Pretrain
 
 ```sh
+uv run scripts/extract_chorales.py data/chorales.txt
 ./build/harmony-gpt
+uv run scripts/plot_loss.py run/loss.csv --guess 6.1841
+```
+
+`harmony-gpt` pretrains a model of 496,980 parameters (4 blocks, width 90, a
+context of 192 tokens and a vocabulary of 485) on Bach's chorales with their
+harmony removed. The first command writes the chorales, from the corpus that
+ships with `music21`, to a file that is not kept in the repository.
+
+Every tenth chorale is held out and never trained on. The run folder, `run/`
+by default, gets `loss.csv`, with the training loss of every step and the
+held-out loss every 100 steps, and `weights.bin`, the weights with the lowest
+held-out loss so far.
+
+The arguments are `harmony-gpt [steps] [learning rate] [run folder] [corpus
+file] [resume]`, with defaults of 2,000 steps and a peak learning rate of
+0.001. `resume` as the fifth argument starts from the weights already in the
+run folder. The optimiser is AdamW with a warmup, a cosine decay and gradient
+clipping. On an Apple M4 a step takes about 0.8 s, so the default run takes
+about half an hour. The model's size is set by constants at the top of
+`src/main.cpp`, because every shape is fixed at compile time.
+
+## Examples
+
+```sh
+./build/motifs
 uv run scripts/plot_loss.py loss.csv --perfect 0.7581 --guess 3.4657
 ```
 
-The program trains the model on repeated motifs. Every sequence is one random
-motif of 8 tokens repeated across 32 positions, so the first pass through the
-motif cannot be predicted and every later token is a copy of the token 8
-positions back. A model that has learned this guesses the first 7 targets and
-predicts the remaining 25, which puts its loss at `7/32 * log(32) = 0.758`.
+`motifs` trains a one-block model on a toy task that checks the engine end to
+end. Every sequence is one random motif of 8 tokens repeated across 32
+positions, so the first pass through the motif cannot be predicted and every
+later token is a copy of the token 8 positions back. A model that has learned
+this guesses the first 7 targets and predicts the remaining 25, which puts its
+loss at `7/32 * log(32) = 0.758`. Its arguments are `motifs [steps] [learning
+rate] [gradient clip] [loss csv]`.
 
-The arguments are `harmony-gpt [steps] [learning rate] [gradient clip] [loss
-csv]`, with defaults of 3,000 steps, a learning rate of 0.003, no clipping, and
-`loss.csv`. The optimiser is AdamW. The batch size, context, width, vocabulary and motif length are
-constants at the top of `src/main.cpp`, because every shape is fixed at compile
-time.
+```sh
+./build/listen play
+./build/listen generate
+./build/listen chorale
+```
+
+`listen` renders music to wav files: a hand-written piece on a harmonic and a
+stretched instrument, eight bars from the rule-based generator, and eight bars
+of a chorale as written and with its harmony removed. The last two write a
+folder with the full piece and each voice on its own.
 
 ## Preliminary results
+
+These are from the `motifs` example.
 
 ![Training loss per step](docs/loss.png)
 
@@ -103,6 +138,10 @@ in `audio/` was written with AI assistance.
 | `engine/backend_metal.h` | Metal kernel stubs |
 | `engine/execute.h` | forward and backward passes over a model |
 | `engine/optimizer.h` | AdamW and gradient clipping |
-| `src/main.cpp` | the repeated-motif task and the training loop |
+| `src/main.cpp` | pretraining on the chorales |
+| `examples/motifs.cpp` | the repeated-motif task |
+| `examples/listen.cpp` | renders music to wav files |
+| `audio/` | tokens to notes, roughness, rendering, the generator and the corpus |
+| `scripts/extract_chorales.py` | writes the chorales as note lists |
 | `scripts/plot_loss.py` | plots the loss curve |
 | `engine/tests` | compile-time and run-time tests |
