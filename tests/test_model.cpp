@@ -1249,15 +1249,25 @@ int main() {
   using Loss = Tensor<float, Layout<0>{}, Location{Region::Actvt, 64}>;
 
   alignas(64) float loss_actvt[32]{1, 2, 3, 1000, 1001, 1002};
+  alignas(64) float loss_grad[32]{};
   int32_t target_data[2]{2, 0};
+  loss_grad[16] = 1.0f;
   Arena loss_arena{};
   loss_arena.regions[static_cast<size_t>(Region::Actvt)] = loss_actvt;
   loss_arena.regions[static_cast<size_t>(Region::Inp)] = target_data;
+  loss_arena.grads[static_cast<size_t>(Region::Actvt)] = loss_grad;
 
   forward<LayerOp::CrossEntropy>(loss_arena, Loss{}, Logits{}, Targets{});
   check(
       near(loss_actvt[16], 1.4076060f),
       "cross entropy is the mean of minus log of the target's probability");
+
+  backward<LayerOp::CrossEntropy>(loss_arena, Loss{}, Logits{}, Targets{});
+  check(
+      near(loss_grad[0], 0.0450153f) && near(loss_grad[1], 0.1223643f) &&
+          near(loss_grad[2], -0.1673795f) && near(loss_grad[3], -0.4549847f) &&
+          near(loss_grad[4], 0.1223643f) && near(loss_grad[5], 0.3326205f),
+      "cross entropy backward is the probabilities minus the one-hot target");
 #endif
 
   float square_data[6]{1, 2, 3, 4, 5, 6};

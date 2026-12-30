@@ -728,8 +728,45 @@ struct Kernel<LayerOp::CrossEntropy> {
     view(arena, out)() = total / static_cast<T>(logits.layout_v.shape[0]);
   }
 
+  // logits_grad += g * (softmax(logits) - one_hot(target)) / rows
   template <StaticTensor Out, StaticTensor A, StaticTensor B>
-  static void backward(Arena const&, Out, A, B) {}
+  static void backward(Arena const& arena, Out out, A a, B b) {
+    using T = typename A::element;
+    constexpr auto targets_layout = B::layout_v;
+
+    check_shapes<Out, A, B>();
+
+    if constexpr (has_grad(A::location_v.reg)) {
+      auto const logits = rows(view(arena, a));
+      auto const logits_grad = rows(grad_view(arena, a));
+      auto const targets = view(arena, b);
+
+      size_t const classes = logits.layout_v.shape[1];
+      T const scale =
+          grad_view(arena, out)() / static_cast<T>(logits.layout_v.shape[0]);
+      size_t r = 0;
+
+      for_each_index<targets_layout>([&](auto... i) {
+        auto const target = static_cast<size_t>(targets(i...));
+        assert(target < classes && "cross_entropy: target out of range");
+
+        T const largest =
+            reduce(logits, r, std::numeric_limits<T>::lowest(), [](T acc, T x) {
+              return std::max(acc, x);
+            });
+        T const sum = reduce(logits, r, T{}, [largest](T acc, T x) {
+          return acc + std::exp(x - largest);
+        });
+
+        for (size_t c = 0; c < classes; ++c) {
+          T const p = std::exp(logits(r, c) - largest) / sum;
+          logits_grad(r, c) += scale * (p - (c == target ? T{1} : T{}));
+        }
+
+        r++;
+      });
+    }
+  }
 };
 
 } // namespace harmony
