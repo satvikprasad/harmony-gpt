@@ -4,8 +4,8 @@
 #include <initializer_list>
 #include <string_view>
 
-#include "model/model.h"
-#include "model/planner.h"
+#include "model.h"
+#include "planner.h"
 
 /* Tests for build_model. The compile-time cases are static_asserts, so they
    are checked by building this file. The failure cases run in main, because a

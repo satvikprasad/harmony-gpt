@@ -6,7 +6,7 @@ be checked before anything runs.
 
 ![The dummy model's graph](docs/model.png)
 
-The graph above is `dummy_spec` in `src/model/model.h`: a one-block,
+The graph above is `dummy_spec` in `src/model.h`: a one-block,
 single-head GPT from token ids to a loss.
 
 ## Build
@@ -25,7 +25,8 @@ ctest --test-dir build
 
 | Path | Contents |
 |---|---|
-| `src/model` | model spec, makers, `build_model` |
-| `src/tensor` | tensor and layout types |
-| `src/arena` | memory arena |
+| `src/model.h` | model spec, makers, `build_model` |
+| `src/planner.h` | memory planner |
+| `src/tensor.h` | tensor and layout types |
+| `src/arena.h` | memory arena |
 | `tests` | compile-time and run-time tests |

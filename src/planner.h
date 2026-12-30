@@ -1,7 +1,7 @@
 #pragma once
 
 #include <array>
-#include "model/model.h"
+#include "model.h"
 
 enum class Region { Wgt, Const, Inp, Actvt, None };
 constexpr inline size_t region_count = static_cast<size_t>(Region::None);

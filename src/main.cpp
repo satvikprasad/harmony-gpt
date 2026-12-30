@@ -1,7 +1,7 @@
 #include <cstdio>
 
-#include "model/model.h"
-#include "model/planner.h"
+#include "model.h"
+#include "planner.h"
 
 namespace {
 constexpr auto model = build_model(dummy_spec);
