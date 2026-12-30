@@ -86,7 +86,10 @@ training loop and not much of the model's capacity.
 
 The training engine is a CMake project of its own in `engine/`, built as the
 library `harmony::engine`. The trainer in `src/` is a program that links
-against it.
+against it. The audio engine has its own project in `audio/`, as
+`harmony::audio`. It decodes tokens into notes, scores their roughness and
+renders them to samples, and does not depend on the training engine. The code
+in `audio/` was written with AI assistance.
 
 | Path | Contents |
 |---|---|
