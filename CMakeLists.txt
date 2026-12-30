@@ -67,6 +67,15 @@ target_link_libraries(motifs PRIVATE harmony::engine)
 add_executable(listen examples/listen.cpp)
 target_link_libraries(listen PRIVATE harmony::audio)
 
+# Times the engine's kernels on their own, against the machine's ceilings.
+# Apple's matrix multiply is linked in as a reference to compare with.
+add_executable(kernel-bench bench/kernels.cpp)
+target_link_libraries(kernel-bench PRIVATE harmony::engine)
+if(APPLE)
+  target_link_libraries(kernel-bench PRIVATE "-framework Accelerate")
+  target_compile_definitions(kernel-bench PRIVATE ACCELERATE_NEW_LAPACK)
+endif()
+
 # Removes unused #includes from every source and header:
 #   cmake --build build --target fix-includes
 # clang-format cannot do this; it only sorts includes.
@@ -79,7 +88,8 @@ if(CLANG_INCLUDE_CLEANER)
     ${PROJECT_SOURCE_DIR}/audio/*.cpp
     ${PROJECT_SOURCE_DIR}/src/*.h
     ${PROJECT_SOURCE_DIR}/src/*.cpp
-    ${PROJECT_SOURCE_DIR}/examples/*.cpp)
+    ${PROJECT_SOURCE_DIR}/examples/*.cpp
+    ${PROJECT_SOURCE_DIR}/bench/*.cpp)
 
   add_custom_target(fix-includes
     COMMAND ${CLANG_INCLUDE_CLEANER}

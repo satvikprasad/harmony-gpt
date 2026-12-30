@@ -53,6 +53,31 @@ clipping. On an Apple M4 a step takes about 0.8 s, so the default run takes
 about half an hour. The model's size is set by constants at the top of
 `src/main.cpp`, because every shape is fixed at compile time.
 
+## Profile
+
+```sh
+cmake -S . -B build-profile -DHARMONY_PROFILE=ON
+cmake --build build-profile
+./build-profile/harmony-gpt 20
+```
+
+With `HARMONY_PROFILE` on, every kernel call is timed, and the trainer ends
+with a table of where a step goes: time by kind of kernel, in each direction,
+and the slowest nodes. A matrix multiply's rate is given in GFLOP/s and any
+other kernel's in GB/s of memory moved, both worked out from the shapes.
+
+```sh
+./build/kernel-bench
+uv run scripts/plot_roofline.py bench.csv
+```
+
+`kernel-bench` times kernels on their own, at a range of sizes and at the
+model's shapes, against two ceilings it measures first: the arithmetic one core
+can do and the memory it can move. Its arguments are `kernel-bench [filter]
+[csv file] [seconds per measurement]`; a filter such as `"matmul backward"`
+runs only matching measurements, in about a second. The script draws the
+rates against the roofline.
+
 ## Examples
 
 ```sh
@@ -142,6 +167,8 @@ in `audio/` was written with AI assistance.
 | `src/main.cpp` | pretraining on the chorales |
 | `examples/motifs.cpp` | the repeated-motif task |
 | `examples/listen.cpp` | renders music to wav files |
+| `bench/kernels.cpp` | times kernels against the machine's ceilings |
+| `scripts/plot_roofline.py` | draws those times against the roofline |
 | `audio/` | tokens to notes, roughness, rendering, the generator and the corpus |
 | `scripts/extract_chorales.py` | writes the chorales as note lists |
 | `scripts/plot_loss.py` | plots the loss curve |

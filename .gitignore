@@ -8,3 +8,6 @@ build/
 /chorale*/
 /run*/
 /docs/steps.md
+/bench.csv
+/bench.png
+/compare.png
