@@ -4,11 +4,13 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <random>
 #include <string>
 #include <vector>
 
 #include "analysis.h"
+#include "corpus.h"
 #include "generator.h"
 #include "notes.h"
 #include "roughness.h"
@@ -471,6 +473,128 @@ int main(int argc, char** argv) {
       intervals > 50'000 &&
           static_cast<double>(most) < 1.15 * static_cast<double>(fewest),
       "no interval between voices is favoured: the data carries no harmony");
+
+  // corpus: a made-up source of two pieces, both in plain major chords
+  std::filesystem::path const folder = argc > 1
+      ? std::filesystem::path(argv[1])
+      : std::filesystem::temp_directory_path();
+  std::string const corpus_path = (folder / "test_corpus.txt").string();
+  {
+    std::ofstream file{corpus_path};
+    file << "piece first 32\nbars 0 16\n";
+    // bass on c, a middle voice on e and g, the top an octave above the bass
+    int const roots[] = {48, 53, 55, 48};
+    for (int chord = 0; chord < 4; ++chord) {
+      int const at = chord * 8;
+      file << "note 0 " << at << " 8 " << roots[chord] << "\n";
+      file << "note 1 " << at << " 4 " << roots[chord] + 4 << "\n";
+      file << "note 1 " << at + 4 << " 4 " << roots[chord] + 7 << "\n";
+      file << "note 2 " << at << " 8 " << roots[chord] + 7 << "\n";
+      file << "note 3 " << at << " 2 " << roots[chord] + 12 << "\n";
+      file << "note 3 " << at + 2 << " 6 " << roots[chord] + 16 << "\n";
+    }
+    file << "piece second 16\nbars 0 4\n"
+         << "note 0 0 16 50\nnote 1 4 12 57\nnote 2 0 16 62\n";
+  }
+  std::vector<SourcePiece> const corpus = load_corpus(corpus_path.c_str());
+  check(
+      corpus.size() == 2 && corpus[0].name == "first" &&
+          corpus[0].steps == 32 &&
+          corpus[0].bars == std::vector<uint32_t>{0, 16} &&
+          corpus[0].notes.size() == 24 && corpus[1].notes.size() == 3 &&
+          corpus[1].notes[1].voice == 1 && corpus[1].notes[1].start == 4 &&
+          corpus[1].notes[1].length == 12 && corpus[1].notes[1].midi == 57 &&
+          load_corpus("/no/such/file").empty(),
+      "a corpus file is read as pieces with bars and notes");
+
+  ExcerptSettings as_written;
+  as_written.steps = 32;
+  as_written.remove_harmony = false;
+  Piece const plain = decode(excerpt(rng, corpus[0], grid, as_written), 481);
+  check(
+      plain.malformed == 0 && plain.steps.size() == 32 &&
+          plain.bars == std::vector<uint32_t>{0, 16} &&
+          plain.steps[0][0] == 120 && plain.steps[0][2] == 240 &&
+          plain.steps[2][2] == 280 &&
+          (plain.steps[0][1] == 160 || plain.steps[0][1] == 190) &&
+          plain.notes.size() >= 12,
+      "an excerpt as written puts each note on the grid at ten steps a semitone");
+
+  ExcerptSettings one_bar;
+  one_bar.steps = 16;
+  bool starts_on_bars = true;
+  for (int n = 0; n < 20; ++n) {
+    Piece const cut = decode(excerpt(rng, corpus[0], grid, one_bar), 481);
+    starts_on_bars = starts_on_bars && cut.steps.size() == 16 &&
+        cut.bars == std::vector<uint32_t>{0} && cut.malformed == 0;
+  }
+  check(
+      starts_on_bars,
+      "an excerpt starts at a bar line and has the length asked");
+
+  // removing the harmony keeps rhythm and contour and flattens the intervals
+  ExcerptSettings scrubbed;
+  scrubbed.steps = 32;
+  std::array<size_t, 12> before{};
+  std::array<size_t, 12> after{};
+  bool same_rhythm = true;
+  bool same_contour = true;
+  bool steps_off_scale = false;
+
+  for (int n = 0; n < 3'000; ++n) {
+    std::mt19937_64 twin = rng;
+    Piece const kept = decode(excerpt(twin, corpus[0], grid, as_written), 481);
+    Piece const moved = decode(excerpt(rng, corpus[0], grid, scrubbed), 481);
+
+    same_rhythm = same_rhythm && kept.notes.size() == moved.notes.size();
+    for (size_t i = 0; same_rhythm && i < kept.notes.size(); ++i) {
+      NoteEvent const& a = kept.notes[i];
+      NoteEvent const& b = moved.notes[i];
+      same_rhythm =
+          a.voice == b.voice && a.start == b.start && a.length == b.length;
+    }
+
+    std::array<int32_t, voice_count> last_kept{silent, silent, silent};
+    std::array<int32_t, voice_count> last_moved{silent, silent, silent};
+    for (size_t i = 0; same_rhythm && i < kept.notes.size(); ++i) {
+      size_t const v = kept.notes[i].voice;
+      if (last_kept[v] != silent) {
+        int32_t const was = kept.notes[i].pitch - last_kept[v];
+        int32_t const is = moved.notes[i].pitch - last_moved[v];
+        same_contour =
+            same_contour && (was > 0) == (is > 0) && (was < 0) == (is < 0);
+        steps_off_scale = steps_off_scale || is % 10 != 0;
+      }
+      last_kept[v] = kept.notes[i].pitch;
+      last_moved[v] = moved.notes[i].pitch;
+    }
+
+    for (auto const& [counted, heard] :
+         {std::pair{&before, &kept}, std::pair{&after, &moved}}) {
+      for (Step const& step : heard->steps) {
+        for (size_t i = 0; i < voice_count; ++i) {
+          for (size_t j = i + 1; j < voice_count; ++j) {
+            ++(*counted)[static_cast<size_t>(
+                ((step[j] - step[i]) % 120 + 120) % 120 / 10)];
+          }
+        }
+      }
+    }
+  }
+
+  check(
+      same_rhythm && same_contour,
+      "removing the harmony keeps every note's rhythm and direction");
+  check(
+      steps_off_scale,
+      "removing the harmony takes melodic steps off the scale");
+  check(
+      *std::min_element(before.begin(), before.end()) == 0 &&
+          static_cast<double>(*std::max_element(after.begin(), after.end())) <
+              1.2 *
+                  static_cast<double>(
+                      *std::min_element(after.begin(), after.end())),
+      "chords that used a few intervals use every interval equally afterwards");
 
   // wav writer
   std::vector<float> const five{0.0f, 1.0f, -1.0f, 0.5f, 2.0f};
