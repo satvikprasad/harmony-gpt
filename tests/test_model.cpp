@@ -972,12 +972,16 @@ int main() {
       Location{Region::Actvt, 0}>;
 
   float table_data[6]{10, 11, 20, 21, 30, 31};
+  float table_grad[6]{};
   int32_t index_data[4]{2, 0, 2, 2};
   float gathered_data[8]{};
+  float gathered_grad[8]{1, 2, 3, 4, 5, 6, 7, 8};
   Arena gather_arena{};
   gather_arena.regions[static_cast<size_t>(Region::Wgt)] = table_data;
   gather_arena.regions[static_cast<size_t>(Region::Inp)] = index_data;
   gather_arena.regions[static_cast<size_t>(Region::Actvt)] = gathered_data;
+  gather_arena.grads[static_cast<size_t>(Region::Wgt)] = table_grad;
+  gather_arena.grads[static_cast<size_t>(Region::Actvt)] = gathered_grad;
 
   forward<LayerOp::Gather>(gather_arena, Gathered{}, Table{}, Indices{});
   check(
@@ -985,6 +989,13 @@ int main() {
           gathered_data[2] == 10.0f && gathered_data[3] == 11.0f &&
           gathered_data[4] == 30.0f && gathered_data[7] == 31.0f,
       "gather copies the table row each index names");
+
+  backward<LayerOp::Gather>(gather_arena, Gathered{}, Table{}, Indices{});
+  check(
+      table_grad[0] == 3.0f && table_grad[1] == 4.0f && table_grad[2] == 0.0f &&
+          table_grad[3] == 0.0f && table_grad[4] == 13.0f &&
+          table_grad[5] == 16.0f,
+      "gather backward sums the gradient of every use of a table row");
 #endif
 
   execute_forward<dummy_model, dummy_plan>(arena);

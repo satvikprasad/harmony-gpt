@@ -161,7 +161,34 @@ struct Kernel<LayerOp::Gather> {
   }
 
   template <StaticTensor Out, StaticTensor A, StaticTensor B>
-  static void backward(Arena const&, Out, A, B) {}
+  static void backward(Arena const& arena, Out out, A a, B b) {
+    constexpr auto table_layout = A::layout_v;
+    constexpr auto idx_layout = B::layout_v;
+
+    check_shapes<Out, A, B>();
+
+    if constexpr (has_grad(A::location_v.reg)) {
+      auto const g_view = rows(grad_view(arena, out));
+      auto const table_grad = grad_view(arena, a);
+      auto const idx_view = view(arena, b);
+
+      size_t const width = table_layout.shape[1];
+      size_t r = 0;
+
+      // each out row hands its gradient back to the table row it was copied
+      // from; a row gathered more than once collects every contribution
+      for_each_index<idx_layout>([&](auto... i) {
+        auto const row = static_cast<size_t>(idx_view(i...));
+        assert(row < table_layout.shape[0] && "gather: index out of range");
+
+        for (size_t c = 0; c < width; ++c) {
+          table_grad(row, c) += g_view(r, c);
+        }
+
+        r++;
+      });
+    }
+  }
 };
 
 // transpose(a): swaps the last two axes
