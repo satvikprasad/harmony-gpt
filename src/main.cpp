@@ -29,8 +29,8 @@ using namespace harmony;
  * The loss of every step is written to the csv, loss.csv by default;
  * scripts/plot_loss.py draws it.
  *
- * Without clipping, plain gradient descent either blows up as soon as the
- * model starts to learn or freezes with a few positions permanently wrong.
+ * Training uses AdamW. Clipping is off by default; AdamW does not need it
+ * here.
  */
 namespace {
 constexpr uint32_t batch = 32;
@@ -125,9 +125,9 @@ void print_sample(Arena const& arena) {
 
 int main(int argc, char** argv) {
   int const steps = argc > 1 ? std::atoi(argv[1]) : 3000;
-  float const lr = argc > 2 ? static_cast<float>(std::atof(argv[2])) : 1.0f;
+  float const lr = argc > 2 ? static_cast<float>(std::atof(argv[2])) : 3e-3f;
   float const max_norm =
-      argc > 3 ? static_cast<float>(std::atof(argv[3])) : 1.0f;
+      argc > 3 ? static_cast<float>(std::atof(argv[3])) : 0.0f;
   char const* const csv_path = argc > 4 ? argv[4] : "loss.csv";
   int const report_every = 250;
 
@@ -135,7 +135,7 @@ int main(int argc, char** argv) {
       static_cast<float>(context) * std::log(static_cast<float>(vocab));
   std::printf(
       "repeated motifs: batch %u, context %u, width %u, vocab %u, motif %u\n"
-      "%d steps at learning rate %g, gradients clipped to %g\n"
+      "%d adamw steps at learning rate %g, gradient clip %g (0 is none)\n"
       "the loss of a perfect model is %.3f\n\n",
       batch,
       context,
@@ -175,7 +175,7 @@ int main(int argc, char** argv) {
     if (max_norm > 0.0f) {
       clip_grads<model, memory_plan>(arena, max_norm);
     }
-    sgd_step<model, memory_plan>(arena, lr);
+    adamw_step<model, memory_plan>(arena, AdamW{.lr = lr}, step);
 
     if (step % report_every == 0 || step == steps) {
       int const since =

@@ -755,6 +755,11 @@ bool rejects(ModelSpec<N> const& layers) {
 
 int failures = 0;
 
+[[maybe_unused]] bool near(float x, float y) {
+  float const d = x - y;
+  return d < 1e-5f && d > -1e-5f;
+}
+
 void check(bool ok, char const* what) {
   std::printf("%s %s\n", ok ? "PASS" : "FAIL", what);
   failures += ok ? 0 : 1;
@@ -1212,11 +1217,6 @@ int main() {
   backward<LayerOp::Transpose>(flip_arena, Tall{}, Wide{});
   check(flip_grad[1] == 6.0f, "transpose backward accumulates");
 
-  auto const near = [](float x, float y) {
-    float const d = x - y;
-    return d < 1e-5f && d > -1e-5f;
-  };
-
   using Row4In = Tensor<float, Layout<1>{{4}, {1}}, Location{Region::Actvt, 0}>;
   using Row4Out =
       Tensor<float, Layout<1>{{4}, {1}}, Location{Region::Actvt, 64}>;
@@ -1500,10 +1500,41 @@ int main() {
   wte_view(3, 5) = 2.0f;
   wte_grad(3, 5) = 4.0f;
   float const eps_before = *leaf("ln_eps");
-  sgd_step<dummy_model, dummy_plan>(arena, 0.25f);
+  constexpr size_t bias_i = index_of(dummy_model, "ln_1.bias");
+  auto const bias_view = view_at<dummy_model, dummy_plan, bias_i>(arena);
+  bias_view(2) = 2.0f;
+  grad_view_at<dummy_model, dummy_plan, bias_i>(arena)(2) = -4.0f;
+
+  AdamW const plain{.lr = 0.25f, .weight_decay = 0.0f};
+  adamw_step<dummy_model, dummy_plan>(arena, plain, 1);
   check(
-      wte_view(3, 5) == 1.0f && *leaf("ln_eps") == eps_before,
-      "sgd_step subtracts lr times the gradient from parameters only");
+      near(wte_view(3, 5), 1.75f) && near(bias_view(2), 2.25f) &&
+          *leaf("ln_eps") == eps_before,
+      "the first adamw step moves a parameter by lr against its gradient");
+  check(
+      near(
+          momentum_view_at<dummy_model, dummy_plan, wte_i>(arena)(3, 5),
+          0.4f) &&
+          near(
+              grad_scale_view_at<dummy_model, dummy_plan, wte_i>(arena)(3, 5),
+              0.016f),
+      "adamw keeps running means of the gradient and of its square");
+
+  adamw_step<dummy_model, dummy_plan>(arena, plain, 2);
+  check(
+      near(wte_view(3, 5), 1.5f),
+      "a repeated gradient keeps the adamw step at lr");
+
+  zero_grads(arena, dummy_plan);
+  wte_view(3, 5) = 2.0f;
+  bias_view(2) = 2.0f;
+  float const wte_before = wte_view(0, 0);
+  AdamW const decaying{.lr = 0.25f, .beta1 = 0.0f, .weight_decay = 0.1f};
+  adamw_step<dummy_model, dummy_plan>(arena, decaying, 1000);
+  check(
+      near(wte_view(3, 5), 1.95f) && bias_view(2) == 2.0f &&
+          near(wte_view(0, 0), wte_before * 0.975f),
+      "weight decay shrinks matrices and leaves biases alone");
 
   zero_grads(arena, dummy_plan);
   wte_grad(0, 0) = 3.0f;
@@ -1525,12 +1556,11 @@ int main() {
     execute_forward<dummy_model, dummy_plan>(arena);
     zero_grads(arena, dummy_plan);
     execute_backward<dummy_model, dummy_plan>(arena);
-    clip_grads<dummy_model, dummy_plan>(arena, 1.0f);
-    sgd_step<dummy_model, dummy_plan>(arena, 0.5f);
+    adamw_step<dummy_model, dummy_plan>(arena, AdamW{.lr = 1e-2f}, step + 1);
   }
   check(
       loss_now() < loss_before - 0.5f,
-      "gradient descent lowers the loss on a fixed batch");
+      "adamw lowers the loss on a fixed batch");
 #endif
 
   dealloc(arena, dummy_plan);

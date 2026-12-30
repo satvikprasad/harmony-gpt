@@ -61,31 +61,76 @@ float clip_grads(Arena const& arena, float max_norm) {
       arena, max_norm, std::make_index_sequence<model.nodes.size()>());
 }
 
+struct AdamW {
+  float lr = 1e-3f;
+  float beta1 = 0.9f; // how long momentum remembers
+  float beta2 = 0.999f; // how long the gradient scale remembers
+  float eps = 1e-8f;
+  float weight_decay = 0.01f;
+};
+
 template <auto const& model, auto const& plan, size_t I>
-void sgd_node(Arena const& arena, float lr) {
+void adamw_node(
+    Arena const& arena,
+    AdamW const& opt,
+    float warmup1,
+    float warmup2) {
   if constexpr (model.nodes[I].spec.op == LayerOp::Param) {
     using T = ElementAt<model, I>;
 
+    // matrices decay towards zero; gains and biases are left alone
+    T const decay = layout_of<model, I>.rank_v >= 2
+        ? static_cast<T>(opt.weight_decay)
+        : T{};
+
     for_each_element(
-        [lr](T& w, T g) { w -= static_cast<T>(lr) * g; },
+        [&](T& w, T g, T& m, T& s) {
+          m = opt.beta1 * m + (1 - opt.beta1) * g;
+          s = opt.beta2 * s + (1 - opt.beta2) * g * g;
+
+          T const step = (m / warmup1) / (std::sqrt(s / warmup2) + opt.eps);
+          w -= opt.lr * (step + decay * w);
+        },
         view_at<model, plan, I>(arena),
-        grad_view_at<model, plan, I>(arena));
+        grad_view_at<model, plan, I>(arena),
+        momentum_view_at<model, plan, I>(arena),
+        grad_scale_view_at<model, plan, I>(arena));
   }
 }
 
 template <auto const& model, auto const& plan, size_t... I>
-void sgd_nodes(Arena const& arena, float lr, std::index_sequence<I...>) {
-  (sgd_node<model, plan, I>(arena, lr), ...);
+void adamw_nodes(
+    Arena const& arena,
+    AdamW const& opt,
+    float warmup1,
+    float warmup2,
+    std::index_sequence<I...>) {
+  (adamw_node<model, plan, I>(arena, opt, warmup1, warmup2), ...);
 }
 
 /*
- * @brief plain gradient descent: w -= lr * gradient, for every parameter.
- * Run execute_backward first to fill the gradients.
+ * @brief one AdamW update of every parameter. Run execute_backward first to
+ * fill the gradients.
+ *
+ * Momentum is a running mean of each gradient and the gradient scale a
+ * running mean of its square, both kept in the arena next to the weights.
+ * A weight moves by momentum / sqrt(gradient scale), so every weight takes
+ * steps of about lr whatever the size of its gradient.
+ *
+ * @param step the number of this update, counted from 1; the two running
+ * means start at zero, and the step corrects for that
  */
 template <auto const& model, auto const& plan>
-void sgd_step(Arena const& arena, float lr) {
-  sgd_nodes<model, plan>(
-      arena, lr, std::make_index_sequence<model.nodes.size()>());
+void adamw_step(Arena const& arena, AdamW const& opt, int step) {
+  float const warmup1 = 1 - std::pow(opt.beta1, static_cast<float>(step));
+  float const warmup2 = 1 - std::pow(opt.beta2, static_cast<float>(step));
+
+  adamw_nodes<model, plan>(
+      arena,
+      opt,
+      warmup1,
+      warmup2,
+      std::make_index_sequence<model.nodes.size()>());
 }
 
 } // namespace harmony
