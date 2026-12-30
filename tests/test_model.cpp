@@ -1241,6 +1241,23 @@ int main() {
       near(reduce_grad[3], 0.0f) && near(reduce_grad[4], 0.0f) &&
           near(reduce_grad[5], 0.0f),
       "softmax backward is zero for a gradient that is constant along a row");
+
+  using Logits =
+      Tensor<float, Layout<2>{{2, 3}, {3, 1}}, Location{Region::Actvt, 0}>;
+  using Targets =
+      Tensor<int32_t, Layout<1>{{2}, {1}}, Location{Region::Inp, 0}>;
+  using Loss = Tensor<float, Layout<0>{}, Location{Region::Actvt, 64}>;
+
+  alignas(64) float loss_actvt[32]{1, 2, 3, 1000, 1001, 1002};
+  int32_t target_data[2]{2, 0};
+  Arena loss_arena{};
+  loss_arena.regions[static_cast<size_t>(Region::Actvt)] = loss_actvt;
+  loss_arena.regions[static_cast<size_t>(Region::Inp)] = target_data;
+
+  forward<LayerOp::CrossEntropy>(loss_arena, Loss{}, Logits{}, Targets{});
+  check(
+      near(loss_actvt[16], 1.4076060f),
+      "cross entropy is the mean of minus log of the target's probability");
 #endif
 
   float square_data[6]{1, 2, 3, 4, 5, 6};

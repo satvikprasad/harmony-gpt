@@ -670,7 +670,63 @@ struct Kernel<LayerOp::Softmax> {
 template <>
 struct Kernel<LayerOp::CrossEntropy> {
   template <StaticTensor Out, StaticTensor A, StaticTensor B>
-  static void forward(Arena const&, Out, A, B) {}
+  static void check_shapes() {
+    constexpr auto logits_layout = A::layout_v;
+    constexpr auto targets_layout = B::layout_v;
+
+    static_assert(
+        std::floating_point<typename A::element> &&
+            std::is_same_v<typename Out::element, typename A::element>,
+        "cross_entropy: out and logits must share a floating-point type");
+    static_assert(
+        std::is_same_v<typename B::element, int32_t>,
+        "cross_entropy: targets must be int32");
+    static_assert(Out::layout_v.rank_v == 0, "cross_entropy: out is a scalar");
+    static_assert(
+        logits_layout.rank_v == targets_layout.rank_v + 1,
+        "cross_entropy: logits have one more axis than targets");
+    static_assert(
+        std::ranges::equal(
+            logits_layout.shape | std::views::take(targets_layout.rank_v),
+            targets_layout.shape),
+        "cross_entropy: logits' leading axes must match targets");
+  }
+
+  // loss = mean over rows of -log(softmax(logits)[target])
+  //      = mean of log(sum of exp(logit - largest)) + largest - logits[target]
+  template <StaticTensor Out, StaticTensor A, StaticTensor B>
+  static void forward(Arena const& arena, Out out, A a, B b) {
+    using T = typename A::element;
+    constexpr auto targets_layout = B::layout_v;
+
+    check_shapes<Out, A, B>();
+
+    auto const logits = rows(view(arena, a));
+    auto const targets = view(arena, b);
+
+    size_t r = 0;
+    T total{};
+
+    for_each_index<targets_layout>([&](auto... i) {
+      auto const target = static_cast<size_t>(targets(i...));
+      assert(
+          target < logits.layout_v.shape[1] &&
+          "cross_entropy: target out of range");
+
+      T const largest =
+          reduce(logits, r, std::numeric_limits<T>::lowest(), [](T acc, T x) {
+            return std::max(acc, x);
+          });
+      T const sum = reduce(logits, r, T{}, [largest](T acc, T x) {
+        return acc + std::exp(x - largest);
+      });
+      total += std::log(sum) + largest - logits(r, target);
+
+      r++;
+    });
+
+    view(arena, out)() = total / static_cast<T>(logits.layout_v.shape[0]);
+  }
 
   template <StaticTensor Out, StaticTensor A, StaticTensor B>
   static void backward(Arena const&, Out, A, B) {}
