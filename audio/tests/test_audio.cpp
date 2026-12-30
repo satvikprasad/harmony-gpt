@@ -2,12 +2,16 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <string>
 #include <vector>
 
 #include "notes.h"
 #include "roughness.h"
 #include "synth.h"
 #include "timbre.h"
+#include "wav.h"
 
 using namespace harmony::audio;
 
@@ -52,7 +56,7 @@ static_assert(vocabulary_size(pitches) == 28);
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
   // two bars of two steps:
   //   voice 0: pitch 0 held for three steps, then pitch 7
   //   voice 1: rest, pitch 4, hold, rest
@@ -292,6 +296,53 @@ int main() {
   check(
       render(one_note, too_high, from_a) == audio,
       "a partial above half the sample rate is left out");
+
+  // wav writer
+  std::vector<float> const five{0.0f, 1.0f, -1.0f, 0.5f, 2.0f};
+  std::vector<uint8_t> const wav = wav_bytes(five, 44'100);
+  auto const u16_at = [&](size_t i) {
+    return static_cast<uint32_t>(wav[i]) |
+        static_cast<uint32_t>(wav[i + 1]) << 8;
+  };
+  auto const u32_at = [&](size_t i) { return u16_at(i) | u16_at(i + 2) << 16; };
+  auto const i16_at = [&](size_t i) {
+    return static_cast<int16_t>(static_cast<uint16_t>(u16_at(i)));
+  };
+  check(
+      wav.size() == 44 + 10 && std::memcmp(wav.data(), "RIFF", 4) == 0 &&
+          u32_at(4) == 36 + 10 &&
+          std::memcmp(wav.data() + 8, "WAVEfmt ", 8) == 0 &&
+          std::memcmp(wav.data() + 36, "data", 4) == 0 && u32_at(40) == 10,
+      "a wav file is a 44-byte header followed by two bytes per sample");
+  check(
+      u32_at(16) == 16 && u16_at(20) == 1 && u16_at(22) == 1 &&
+          u32_at(24) == 44'100 && u32_at(28) == 88'200 && u16_at(32) == 2 &&
+          u16_at(34) == 16,
+      "the header says mono, 16-bit pcm at the given sample rate");
+  check(
+      i16_at(44) == 0 && i16_at(46) == 32'767 && i16_at(48) == -32'767 &&
+          i16_at(50) == 16'384 && i16_at(52) == 32'767,
+      "samples are scaled to 16 bits, little-endian, and clipped at full scale");
+
+  std::string const path = (argc > 1 ? std::filesystem::path(argv[1])
+                                     : std::filesystem::temp_directory_path()) /
+      "test_audio_chord.wav";
+  bool const wrote = write_wav(path.c_str(), chord, settings.sample_rate);
+  std::vector<uint8_t> read_back;
+  if (std::FILE* const file = std::fopen(path.c_str(), "rb")) {
+    uint8_t buffer[4096];
+    for (size_t n; (n = std::fread(buffer, 1, sizeof buffer, file)) > 0;) {
+      read_back.insert(read_back.end(), buffer, buffer + n);
+    }
+    std::fclose(file);
+  }
+  check(
+      wrote && read_back == wav_bytes(chord, settings.sample_rate) &&
+          read_back.size() == 44 + 2 * 22'050,
+      "write_wav writes exactly those bytes to a file");
+  check(
+      !write_wav("/no/such/folder/out.wav", chord, settings.sample_rate),
+      "write_wav reports a path it cannot write");
 
   return failures == 0 ? 0 : 1;
 }
