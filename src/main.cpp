@@ -1,5 +1,6 @@
 #include <cstdio>
 
+#include "memory.h"
 #include "model.h"
 #include "planner.h"
 
@@ -47,6 +48,9 @@ int main() {
         region_name(static_cast<Region>(i)),
         memory_plan.region_sz[i]);
   }
+
+  auto arena = alloc(memory_plan);
+  dealloc(arena, memory_plan);
 
   return 0;
 }

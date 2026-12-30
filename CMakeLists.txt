@@ -45,17 +45,17 @@ endif()
 
 add_compile_options(-Wall -Wextra -Wpedantic)
 
-add_library(arena STATIC src/arena.cpp)
-target_include_directories(arena PUBLIC ${PROJECT_SOURCE_DIR}/src)
-
 add_library(tensor STATIC src/tensor.cpp)
-target_link_libraries(tensor PUBLIC arena)
+target_include_directories(tensor PUBLIC ${PROJECT_SOURCE_DIR}/src)
 
 add_library(model STATIC src/model.cpp)
 target_link_libraries(model PUBLIC tensor)
 
+add_library(memory STATIC src/memory.cpp)
+target_link_libraries(memory PUBLIC model)
+
 add_executable(harmony-gpt src/main.cpp)
-target_link_libraries(harmony-gpt PRIVATE model)
+target_link_libraries(harmony-gpt PRIVATE memory)
 
 enable_testing()
 add_subdirectory(tests)

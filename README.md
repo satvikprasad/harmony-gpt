@@ -28,5 +28,5 @@ ctest --test-dir build
 | `src/model.h` | model spec, makers, `build_model` |
 | `src/planner.h` | memory planner |
 | `src/tensor.h` | tensor and layout types |
-| `src/arena.h` | memory arena |
+| `src/memory.h` | memory allocation for a plan |
 | `tests` | compile-time and run-time tests |

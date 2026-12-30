@@ -4,6 +4,7 @@
 #include <initializer_list>
 #include <string_view>
 
+#include "memory.h"
 #include "model.h"
 #include "planner.h"
 
@@ -695,6 +696,47 @@ int main() {
       "accepts a valid pair of layers");
 
   check(!rejects(dummy_spec), "accepts the dummy spec at run time");
+
+  Arena const arena = alloc(dummy_plan);
+  uintptr_t const page = static_cast<uintptr_t>(page_round(1));
+
+  bool mapped = true;
+  bool twins = true;
+  for (size_t i = 0; i < region_count; ++i) {
+    void* const data = arena.regions[i];
+    void* const grad = arena.grads[i];
+
+    mapped = mapped && data != nullptr &&
+        reinterpret_cast<uintptr_t>(data) % page == 0;
+
+    if (has_grad(static_cast<Region>(i))) {
+      twins = twins && grad != nullptr && grad != data &&
+          reinterpret_cast<uintptr_t>(grad) % page == 0;
+    } else {
+      twins = twins && grad == nullptr;
+    }
+  }
+  check(mapped, "every region is mapped on a page boundary");
+  check(twins, "only weights and activations get a gradient twin");
+
+  size_t const wgt = static_cast<size_t>(Region::Wgt);
+  float* const weights = static_cast<float*>(arena.regions[wgt]);
+  float* const weight_grads = static_cast<float*>(arena.grads[wgt]);
+  size_t const count = dummy_plan.region_sz[wgt] / sizeof(float);
+
+  bool zeroed = true;
+  for (size_t i = 0; i < count; ++i) {
+    zeroed = zeroed && weights[i] == 0.0f && weight_grads[i] == 0.0f;
+  }
+  check(zeroed, "a new weight region and its twin start at zero");
+
+  weights[count - 1] = 1.0f;
+  weight_grads[count - 1] = 2.0f;
+  check(
+      weights[count - 1] == 1.0f && weight_grads[count - 1] == 2.0f,
+      "a region and its twin are separate, writable memory");
+
+  dealloc(arena, dummy_plan);
 
   return failures == 0 ? 0 : 1;
 }
