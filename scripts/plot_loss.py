@@ -10,6 +10,10 @@ Several csvs are drawn on the same axes, to compare runs:
 
     uv run scripts/plot_loss.py sgd.csv adamw.csv --labels sgd adamw
 
+With --watch the figure opens in a window and is redrawn as the csvs grow:
+
+    uv run scripts/plot_loss.py run/loss.csv --guess 6.1841 --watch
+
 Each csv has a header and one "step,loss" row per training step. A
 held_out_loss column, filled on some rows, is drawn as a second line. The picture
 is saved next to the first csv unless --out says otherwise.
@@ -21,47 +25,44 @@ from pathlib import Path
 
 import matplotlib
 
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
+
+def read_rows(path):
+    """The csv's rows; none if the file is not there yet."""
+    try:
+        with open(path, newline="") as f:
+            return list(csv.DictReader(f))
+    except FileNotFoundError:
+        return []
 
 
-def read_losses(path):
-    with open(path, newline="") as f:
-        rows = list(csv.DictReader(f))
+def column(rows, name):
+    """The steps and values of one column, skipping rows where it is empty.
 
-    return [int(r["step"]) for r in rows], [float(r["loss"]) for r in rows]
+    A row the trainer is still writing may be cut short; it is skipped too.
+    """
+    steps, values = [], []
+    for row in rows:
+        try:
+            step, value = int(row["step"]), float(row.get(name) or "")
+        except (TypeError, ValueError):
+            continue
+        steps.append(step)
+        values.append(value)
+
+    return steps, values
 
 
-def read_held_out(path):
-    """The steps and values of the held_out_loss column, where it is filled."""
-    with open(path, newline="") as f:
-        rows = [r for r in csv.DictReader(f) if r.get("held_out_loss")]
-
-    return [int(r["step"]) for r in rows], [float(r["held_out_loss"]) for r in rows]
-
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("csv", type=Path, nargs="*", default=[Path("loss.csv")])
-    parser.add_argument("--labels", nargs="*", help="one name per csv")
-    parser.add_argument("--logx", action="store_true", help="log step axis")
-    parser.add_argument("--out", type=Path, help="picture to write")
-    parser.add_argument("--perfect", type=float, help="loss of a perfect model")
-    parser.add_argument("--guess", type=float, help="loss of a uniform guess")
-    args = parser.parse_args()
-
-    out = args.out or args.csv[0].with_suffix(".png")
-    labels = args.labels or (
-        ["loss"] if len(args.csv) == 1 else [path.stem for path in args.csv]
-    )
-    if len(labels) != len(args.csv):
-        parser.error("--labels needs one name per csv")
+def draw(plt, args, labels):
+    plt.clf()
 
     for path, label in zip(args.csv, labels):
-        steps, losses = read_losses(path)
+        rows = read_rows(path)
+        steps, losses = column(rows, "loss")
+        if not losses:
+            continue
         plt.plot(steps, losses, label=label)
 
-        held_steps, held_out = read_held_out(path)
+        held_steps, held_out = column(rows, "held_out_loss")
         if held_out:
             plt.plot(held_steps, held_out, marker="o", label=f"{label}, held out")
 
@@ -78,8 +79,50 @@ def main():
     plt.xlabel("step")
     plt.ylabel("cross-entropy loss")
     plt.legend()
-    plt.savefig(out)
-    print(f"wrote {out}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("csv", type=Path, nargs="*", default=[Path("loss.csv")])
+    parser.add_argument("--labels", nargs="*", help="one name per csv")
+    parser.add_argument("--logx", action="store_true", help="log step axis")
+    parser.add_argument("--out", type=Path, help="picture to write")
+    parser.add_argument("--perfect", type=float, help="loss of a perfect model")
+    parser.add_argument("--guess", type=float, help="loss of a uniform guess")
+    parser.add_argument(
+        "--watch",
+        type=float,
+        nargs="?",
+        const=10.0,
+        metavar="SECONDS",
+        help="show a window and redraw it this often, every 10 seconds if "
+        "no number is given, until the window is closed",
+    )
+    args = parser.parse_args()
+
+    labels = args.labels or (
+        ["loss"] if len(args.csv) == 1 else [path.stem for path in args.csv]
+    )
+    if len(labels) != len(args.csv):
+        parser.error("--labels needs one name per csv")
+
+    if args.watch is None:
+        matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    if args.watch is None:
+        out = args.out or args.csv[0].with_suffix(".png")
+        draw(plt, args, labels)
+        plt.savefig(out)
+        print(f"wrote {out}")
+        return
+
+    figure = plt.figure()
+    while plt.fignum_exists(figure.number):
+        draw(plt, args, labels)
+        if args.out:
+            plt.savefig(args.out)
+        plt.pause(args.watch)
 
 
 if __name__ == "__main__":
