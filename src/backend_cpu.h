@@ -15,6 +15,14 @@ namespace harmony {
 
 namespace {
 /*
+ * @brief copies every element of src into dst; the views share a shape
+ */
+template <typename T, Layout dst_layout, Layout src_layout>
+void copy(View<T, dst_layout> dst, View<T, src_layout> src) {
+  for_each_element([](T& r, T x) { r = x; }, dst, src);
+}
+
+/*
  * @brief binary operation between a and b, broadcasting b to a if required
  */
 template <StaticTensor Out, StaticTensor A, StaticTensor B, typename F>
@@ -251,10 +259,36 @@ struct Kernel<LayerOp::Gather> {
 template <>
 struct Kernel<LayerOp::Transpose> {
   template <StaticTensor Out, StaticTensor A>
-  static void forward(Arena const&, Out, A) {}
+  static void check_shapes() {
+    static_assert(
+        std::is_same_v<typename Out::element, typename A::element>,
+        "transpose: out and a must have the same element type");
+    static_assert(
+        Out::layout_v.rank_v >= 2 && A::layout_v.rank_v == Out::layout_v.rank_v,
+        "transpose: out and a need the same rank, at least two");
+    static_assert(
+        Out::layout_v.shape == transpose_layout<A::layout_v>().shape,
+        "transpose: out must be a's shape with the last two axes swapped");
+  }
 
   template <StaticTensor Out, StaticTensor A>
-  static void backward(Arena const&, Out, A) {}
+  static void forward(Arena const& arena, Out out, A a) {
+    check_shapes<Out, A>();
+
+    copy(view(arena, out), transposed(view(arena, a)));
+  }
+
+  template <StaticTensor Out, StaticTensor A>
+  static void backward(Arena const& arena, Out out, A a) {
+    check_shapes<Out, A>();
+
+    if constexpr (has_grad(A::location_v.reg)) {
+      for_each_element(
+          [](auto& ga, auto g) { ga += g; },
+          transposed(grad_view(arena, a)),
+          grad_view(arena, out));
+    }
+  }
 };
 
 // matmul(a, b): matrix product over the last two axes

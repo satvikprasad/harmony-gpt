@@ -1099,6 +1099,43 @@ int main() {
           rhs_grad[11] == 150.0f && lhs_grad[6] == 5.0f + 6.0f &&
           lhs_grad[0] == 1.0f,
       "matmul backward keeps batched operands' gradients per matrix");
+
+  using Wide = Tensor<
+      float,
+      Layout<3>{{2, 2, 3}, {6, 3, 1}},
+      Location{Region::Actvt, 0}>;
+  using Tall = Tensor<
+      float,
+      Layout<3>{{2, 3, 2}, {6, 2, 1}},
+      Location{Region::Actvt, 64}>;
+
+  alignas(64) float flip_actvt[32]{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+  alignas(64) float flip_grad[32]{};
+  for (size_t i = 0; i < 12; ++i) {
+    flip_grad[16 + i] = static_cast<float>(i + 1);
+  }
+  Arena flip_arena{};
+  flip_arena.regions[static_cast<size_t>(Region::Actvt)] = flip_actvt;
+  flip_arena.grads[static_cast<size_t>(Region::Actvt)] = flip_grad;
+  float const* const tall = flip_actvt + 16;
+
+  forward<LayerOp::Transpose>(flip_arena, Tall{}, Wide{});
+  check(
+      tall[0] == 1.0f && tall[1] == 4.0f && tall[2] == 2.0f &&
+          tall[3] == 5.0f && tall[4] == 3.0f && tall[5] == 6.0f &&
+          tall[6] == 7.0f && tall[7] == 10.0f && tall[11] == 12.0f,
+      "transpose swaps the last two axes of every matrix in a batch");
+
+  backward<LayerOp::Transpose>(flip_arena, Tall{}, Wide{});
+  check(
+      flip_grad[0] == 1.0f && flip_grad[1] == 3.0f && flip_grad[2] == 5.0f &&
+          flip_grad[3] == 2.0f && flip_grad[4] == 4.0f &&
+          flip_grad[5] == 6.0f && flip_grad[6] == 7.0f &&
+          flip_grad[7] == 9.0f && flip_grad[11] == 12.0f,
+      "transpose backward moves each gradient back to where it came from");
+
+  backward<LayerOp::Transpose>(flip_arena, Tall{}, Wide{});
+  check(flip_grad[1] == 6.0f, "transpose backward accumulates");
 #endif
 
   float square_data[6]{1, 2, 3, 4, 5, 6};
