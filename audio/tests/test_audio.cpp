@@ -1,8 +1,12 @@
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <vector>
 
 #include "notes.h"
+#include "roughness.h"
+#include "timbre.h"
 
 using namespace harmony::audio;
 
@@ -22,6 +26,24 @@ constexpr Token H = hold_token;
 
 constexpr Token p(int32_t pitch) {
   return pitch_token(pitch);
+}
+
+bool near(double x, double y, double tolerance = 1e-9) {
+  return std::abs(x - y) <= tolerance;
+}
+
+// the step with the lowest roughness against pitch 0, searched in [from, to]
+int32_t smoothest(PitchTable const& table, int32_t from, int32_t to) {
+  int32_t best = from;
+  for (int32_t q = from; q <= to; ++q) {
+    best = table(0, q) < table(0, best) ? q : best;
+  }
+
+  return best;
+}
+
+bool is_dip(PitchTable const& table, int32_t q) {
+  return table(0, q) < table(0, q - 1) && table(0, q) < table(0, q + 1);
 }
 
 static_assert(p(0) == 4 && p(23) == 27);
@@ -128,6 +150,98 @@ int main() {
               std::vector<Step>{{1, 2, silent}, {silent, silent, silent}} &&
           broken.notes.size() == 2,
       "tokens that break the format are counted and never throw");
+
+  // timbre and tuning
+  Timbre const harmonic = make_timbre(1.0, 0.88);
+  Timbre const stretched = make_timbre(1.1, 0.88);
+  Tuning const twelve = equal_steps(261.6256, 12, 25);
+  check(
+      harmonic.partials.size() == 6 && near(harmonic.partials[2].ratio, 3.0) &&
+          near(harmonic.partials[2].amplitude, 0.88 * 0.88 * 0.88) &&
+          near(stretched.partials[1].ratio, std::pow(2.0, 1.1)),
+      "the parametric timbre has ratios k^alpha and amplitudes decay^k");
+  check(
+      near(twelve.frequency(0), 261.6256) &&
+          near(twelve.frequency(12), 523.2512, 1e-6) &&
+          near(twelve.frequency(9), 440.0, 1e-3),
+      "twelve equal steps reach the octave, and step 9 above middle c is 440");
+
+  // roughness of two tones
+  check(
+      partial_roughness(440, 1, 440, 1) == 0.0 &&
+          partial_roughness(440, 1, 460, 1) >
+              partial_roughness(440, 1, 660, 1) &&
+          partial_roughness(440, 1, 460, 0.5) ==
+              partial_roughness(460, 0.5, 440, 1),
+      "two tones are rough when close, smooth when equal or far apart");
+  check(
+      note_roughness(harmonic, 440, 440) < note_roughness(harmonic, 440, 446),
+      "a unison scores lower than the same pair slightly detuned");
+
+  // pitch table
+  PitchTable const table = make_pitch_table(harmonic, twelve);
+  bool symmetric = true;
+  for (int32_t a = 0; a < 25; ++a) {
+    for (int32_t b = 0; b < 25; ++b) {
+      symmetric = symmetric && table(a, b) == table(b, a);
+    }
+  }
+  check(symmetric, "the pitch-pair table is symmetric");
+  check(
+      near(
+          table(3, 10),
+          note_roughness(harmonic, twelve.frequency(3), twelve.frequency(10))),
+      "a table entry is the roughness of its two notes");
+  check(
+      is_dip(table, 12) && is_dip(table, 7) && is_dip(table, 5),
+      "the harmonic timbre is smoothest at the octave, fifth and fourth");
+
+  Tuning const fine = equal_steps(261.6256, 120, 160);
+  PitchTable const fine_harmonic = make_pitch_table(harmonic, fine);
+  PitchTable const fine_stretched = make_pitch_table(stretched, fine);
+  int32_t const octave = smoothest(fine_harmonic, 100, 150);
+  int32_t const stretched_octave = smoothest(fine_stretched, 100, 150);
+  check(
+      octave == 120 && stretched_octave == 132,
+      "stretching the partials moves the smoothest interval with them");
+
+  // scorer
+  Score const scored = score(piece, table);
+  double const by_hand =
+      table(0, 9) + table(0, 4) + table(0, 9) + table(4, 9) + table(0, 4);
+  check(
+      near(scored.roughness, by_hand) && scored.sounding_pairs == 5,
+      "a piece's score sums the table over every sounding pair");
+  check(
+      near(scored.note_density, 8.0 / 12.0) &&
+          near(scored.distinct_pitches_per_bar, (3 + 3) / 2.0),
+      "the scorer reports note density and distinct pitches per bar");
+
+  Score const silence = score(rests, table);
+  check(
+      silence.roughness == 0.0 && silence.sounding_pairs == 0 &&
+          silence.note_density == 0.0 &&
+          silence.distinct_pitches_per_bar == 0.0,
+      "an all-rest piece scores zero with zero sounding pairs");
+
+  Score const unisons = score(
+      decode(std::vector<Token>{p(3), p(3), p(3), H, H, H}, pitches), table);
+  check(
+      unisons.sounding_pairs == 6 &&
+          near(unisons.distinct_pitches_per_bar, 1) &&
+          near(unisons.note_density, 1.0),
+      "unisons and drones show up as one distinct pitch per bar");
+
+  PitchTable const other = make_pitch_table(stretched, twelve);
+  std::vector<Piece> const batch{piece, rests, piece};
+  std::vector<PitchTable const*> const tables{&table, &table, &other};
+  std::vector<Score> const scores = score(batch, tables);
+  check(
+      scores.size() == 3 && scores[0].roughness == scored.roughness &&
+          scores[1].roughness == 0.0 &&
+          scores[2].roughness != scored.roughness &&
+          near(scores[2].roughness, score(piece, other).roughness),
+      "a batch is scored in one call, each piece with its own timbre");
 
   return failures == 0 ? 0 : 1;
 }
