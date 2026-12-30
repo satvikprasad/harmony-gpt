@@ -808,6 +808,22 @@ static_assert(same_layout(
 static_assert(same_layout(
     transpose_layout<Layout<3>{{2, 4, 5}, {20, 5, 1}}>(),
     Layout<3>{{2, 5, 4}, {20, 1, 5}}));
+static_assert(same_layout(
+    permute_layout<
+        Layout<3>{{2, 4, 5}, {20, 5, 1}},
+        std::array<size_t, 3>{2, 0, 1}>(),
+    Layout<3>{{5, 2, 4}, {1, 20, 5}}));
+static_assert(same_layout(
+    permute_layout<
+        Layout<3>{{2, 4, 5}, {20, 5, 1}},
+        std::array<size_t, 3>{0, 2, 1}>(),
+    transpose_layout<Layout<3>{{2, 4, 5}, {20, 5, 1}}>()));
+static_assert(same_layout(
+    permute_layout<
+        Layout<3>{{2, 4, 5}, {20, 5, 1}},
+        std::array<size_t, 3>{0, 1, 2}>(),
+    Layout<3>{{2, 4, 5}, {20, 5, 1}}));
+
 static_assert(!folds_to_matrices<Layout<1>{{5}, {1}}>());
 static_assert(!folds_to_matrices<Layout<4>{{2, 3, 4, 5}, {0, 20, 5, 1}}>());
 
@@ -1599,6 +1615,18 @@ int main(int argc, char** argv) {
           near(loss_grad[4], 0.1223643f) && near(loss_grad[5], 0.3326205f),
       "cross entropy backward is the probabilities minus the one-hot target");
 #endif
+
+  float cube_data[24]{};
+  for (size_t k = 0; k < 24; ++k) {
+    cube_data[k] = static_cast<float>(k);
+  }
+  auto const turned_cube = permuted<std::array<size_t, 3>{2, 0, 1}>(
+      View<float, Layout<3>{{2, 3, 4}, {12, 4, 1}}>{cube_data});
+  check(
+      turned_cube.layout_v.shape == std::array<size_t, 3>{4, 2, 3} &&
+          turned_cube(3, 1, 2) == 23.0f && turned_cube(1, 0, 2) == 9.0f &&
+          turned_cube(0, 1, 0) == 12.0f,
+      "permuted reads a view with its axes in a new order");
 
   float square_data[6]{1, 2, 3, 4, 5, 6};
   auto const flipped =

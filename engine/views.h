@@ -211,6 +211,39 @@ View<T, transpose_layout<layout>()> transposed(View<T, layout> view) {
 }
 
 /*
+ * @brief reorders the axes of a layout: axis k of the result is axis
+ * order[k] of the original. Nothing is copied; an element keeps its place in
+ * memory and is reached through its indices in the new order.
+ *
+ * Transposing a matrix is the order {1, 0}.
+ *
+ * @tparam layout the layout to reorder
+ * @tparam order every axis of the layout, once each
+ */
+template <Layout layout, std::array<size_t, layout.rank_v> order>
+constexpr Layout<layout.rank_v> permute_layout() {
+  Layout<layout.rank_v> out{};
+  std::array<bool, layout.rank_v> used{};
+
+  for (size_t k = 0; k < layout.rank_v; ++k) {
+    if (order[k] >= layout.rank_v || used[order[k]]) {
+      throw "a permutation must name every axis exactly once.";
+    }
+    used[order[k]] = true;
+
+    out.shape[k] = layout.shape[order[k]];
+    out.stride[k] = layout.stride[order[k]];
+  }
+
+  return out;
+}
+
+template <auto order, typename T, Layout layout>
+View<T, permute_layout<layout, order>()> permuted(View<T, layout> view) {
+  return {view.ptr};
+}
+
+/*
  * @brief compute broadcasted layout when broadcasting B -> A
  *
  * Line up both shapes starting at innermost dimension, and assert that
