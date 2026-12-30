@@ -6,6 +6,7 @@
 
 #include "notes.h"
 #include "roughness.h"
+#include "synth.h"
 #include "timbre.h"
 
 using namespace harmony::audio;
@@ -242,6 +243,55 @@ int main() {
           scores[2].roughness != scored.roughness &&
           near(scores[2].roughness, score(piece, other).roughness),
       "a batch is scored in one call, each piece with its own timbre");
+
+  // renderer
+  Timbre const pure{{{1.0, 1.0}}};
+  Tuning const from_a = equal_steps(440.0, 12, 24);
+  Piece const one_note = decode(
+      std::vector<Token>{p(0), R, R, H, R, R, H, R, R, H, R, R}, pitches);
+  RenderSettings const settings;
+  std::vector<float> const audio = render(one_note, pure, from_a, settings);
+
+  float loudest = 0.0f;
+  size_t crossings = 0;
+  for (size_t i = 0; i < audio.size(); ++i) {
+    loudest = std::max(loudest, std::abs(audio[i]));
+    crossings += i > 0 && (audio[i - 1] < 0.0f) != (audio[i] < 0.0f) ? 1 : 0;
+  }
+  check(
+      audio.size() == 22'050 && near(loudest, 0.9, 1e-6),
+      "a half-second note renders 22,050 samples with a peak of 0.9");
+  check(
+      crossings >= 438 && crossings <= 442,
+      "a 440 Hz note crosses zero about 440 times in half a second");
+  check(
+      audio.front() == 0.0f && std::abs(audio.back()) < 0.01f &&
+          std::abs(audio[2'000]) + std::abs(audio[2'025]) >
+              std::abs(audio[20'000]) + std::abs(audio[20'025]),
+      "the envelope starts and ends near zero and decays in between");
+
+  std::vector<float> const quiet = render(rests, harmonic, twelve);
+  bool all_zero = true;
+  for (float const sample : quiet) {
+    all_zero = all_zero && sample == 0.0f;
+  }
+  check(
+      quiet.size() == 3 * 5'512 + 2 && all_zero,
+      "an all-rest piece renders silence of the right length");
+
+  std::vector<float> const chord = render(piece, harmonic, twelve);
+  float chord_peak = 0.0f;
+  for (float const sample : chord) {
+    chord_peak = std::max(chord_peak, std::abs(sample));
+  }
+  check(
+      chord.size() == 22'050 && near(chord_peak, 0.9, 1e-6),
+      "overlapping notes are mixed and scaled to the same peak");
+
+  Timbre const too_high{{{1.0, 1.0}, {60.0, 1.0}}};
+  check(
+      render(one_note, too_high, from_a) == audio,
+      "a partial above half the sample rate is left out");
 
   return failures == 0 ? 0 : 1;
 }
