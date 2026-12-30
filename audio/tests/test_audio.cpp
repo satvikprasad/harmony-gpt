@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 
+#include "analysis.h"
 #include "notes.h"
 #include "roughness.h"
 #include "synth.h"
@@ -296,6 +297,44 @@ int main(int argc, char** argv) {
   check(
       render(one_note, too_high, from_a) == audio,
       "a partial above half the sample rate is left out");
+
+  // dissonance curve and the choice of grid
+  double const c4 = 261.6256;
+  std::vector<double> const curve = dissonance_curve(harmonic, c4, 1'500);
+  check(
+      curve.size() == 1'501 && curve[0] == note_roughness(harmonic, c4, c4) &&
+          near(curve[700], table(0, 7), 1e-9),
+      "the dissonance curve gives roughness against the interval in cents");
+
+  auto const has_dip_near = [](std::vector<Dip> const& dips, int32_t cents) {
+    return std::any_of(dips.begin(), dips.end(), [&](Dip const& dip) {
+      return std::abs(dip.cents - cents) <= 3;
+    });
+  };
+  std::vector<Dip> const harmonic_dips = consonant_intervals(curve);
+  check(
+      has_dip_near(harmonic_dips, 498) && has_dip_near(harmonic_dips, 702) &&
+          has_dip_near(harmonic_dips, 1'200) &&
+          has_dip_near(harmonic_dips, 386),
+      "the harmonic timbre predicts the just third, fourth, fifth and octave");
+
+  std::vector<Dip> const stretched_dips =
+      consonant_intervals(dissonance_curve(stretched, c4, 1'500));
+  check(
+      has_dip_near(stretched_dips, 772) &&
+          has_dip_near(stretched_dips, 1'320) &&
+          !has_dip_near(stretched_dips, 702) &&
+          !has_dip_near(stretched_dips, 1'200),
+      "the stretched timbre predicts the same intervals stretched by alpha");
+
+  double worst_on_twelve = 1.0;
+  for (Dip const& dip : stretched_dips) {
+    worst_on_twelve =
+        std::min(worst_on_twelve, kept_on_grid(stretched, c4, dip, 12));
+  }
+  check(
+      worst_on_twelve < 0.1,
+      "twelve steps per octave miss smooth intervals of the stretched timbre");
 
   // wav writer
   std::vector<float> const five{0.0f, 1.0f, -1.0f, 0.5f, 2.0f};
