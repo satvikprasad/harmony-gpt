@@ -105,6 +105,20 @@ int main(int argc, char** argv) {
       piece.bars == std::vector<uint32_t>{0, 2} && piece.malformed == 0,
       "bar lines are recorded at the step they precede");
 
+  Piece const solo = only_voice(piece, 1);
+  check(
+      solo.notes ==
+              std::vector<NoteEvent>{
+                  {.voice = 1, .pitch = 4, .start = 1, .length = 2}} &&
+          solo.steps ==
+              std::vector<Step>{
+                  {silent, silent, silent},
+                  {silent, 4, silent},
+                  {silent, 4, silent},
+                  {silent, silent, silent}} &&
+          solo.bars == piece.bars,
+      "one voice can be taken out of a piece, keeping its length and bars");
+
   Piece const no_bos = decode(std::vector<Token>{p(1), p(2), p(3)}, pitches);
   check(
       no_bos.notes.size() == 3 && no_bos.steps.size() == 1 &&

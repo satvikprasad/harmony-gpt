@@ -125,4 +125,24 @@ inline Piece decode(std::span<Token const> tokens, int32_t pitch_count) {
   return piece;
 }
 
+// the piece with every voice but one silenced
+inline Piece only_voice(Piece const& piece, size_t voice) {
+  Piece solo;
+  solo.steps = piece.steps;
+  solo.bars = piece.bars;
+
+  for (NoteEvent const& note : piece.notes) {
+    if (note.voice == voice) {
+      solo.notes.push_back(note);
+    }
+  }
+  for (Step& step : solo.steps) {
+    for (size_t v = 0; v < voice_count; ++v) {
+      step[v] = v == voice ? step[v] : silent;
+    }
+  }
+
+  return solo;
+}
+
 } // namespace harmony::audio
