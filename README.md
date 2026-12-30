@@ -34,9 +34,10 @@ uv run scripts/extract_chorales.py data/chorales.txt
 uv run scripts/plot_loss.py run/loss.csv --guess 6.1841
 ```
 
-`harmony-gpt` pretrains a model of 496,980 parameters (4 blocks, width 90, a
+`harmony-gpt` pretrains a model of 499,560 parameters (4 blocks, width 92, a
 context of 192 tokens and a vocabulary of 485) on Bach's chorales with their
-harmony removed. The first command writes the chorales, from the corpus that
+harmony removed. Positions are encoded by rotating queries and keys inside
+attention, and each token also carries a learned vector for its voice. The first command writes the chorales, from the corpus that
 ships with `music21`, to a file that is not kept in the repository.
 
 Every tenth chorale is held out and never trained on. The run folder, `run/`

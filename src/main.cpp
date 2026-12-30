@@ -45,17 +45,23 @@ using namespace harmony;
 namespace {
 constexpr uint32_t batch = 8;
 constexpr uint32_t context = 192; // tokens; one step of music is three
-constexpr uint32_t width = 90;
+constexpr uint32_t width = 92;
 constexpr size_t blocks = 4;
 
 constexpr int32_t pitches = audio::fine_steps_per_octave * 4 + 1;
 constexpr uint32_t vocab =
     static_cast<uint32_t>(audio::vocabulary_size(pitches));
 
-constexpr auto spec = make_gpt_spec<blocks>(batch, context, width, vocab);
+// rotary positions inside attention, and a learned vector per voice: without
+// them the model could not find the note a voice last played
+constexpr GptFeatures features{.rope = true, .voices = true};
+
+constexpr auto spec =
+    make_gpt_spec<blocks, features>(batch, context, width, vocab);
 constexpr auto model = build_model(spec);
 constexpr auto memory_plan = plan(model);
 
+constexpr int32_t no_voice = 3;
 constexpr uint32_t excerpt_steps = 64; // always more than `context` tokens
 constexpr int warmup_steps = 100;
 constexpr float max_grad_norm = 1.0f;
@@ -70,7 +76,7 @@ auto at(Arena const& arena) {
 
 constexpr size_t tokens_i = index_of(model, "tokens");
 constexpr size_t targets_i = index_of(model, "targets");
-constexpr size_t positions_i = index_of(model, "positions");
+constexpr size_t voices_i = index_of(model, "voices");
 constexpr size_t loss_i = index_of(model, "loss");
 
 struct Corpus {
@@ -94,7 +100,8 @@ Corpus split(std::vector<audio::SourcePiece> const& pieces) {
   return corpus;
 }
 
-// fills `tokens` and `targets` with excerpts, each target one token ahead
+// fills `tokens` and `targets` with excerpts, each target one token ahead,
+// and `voices` with the voice each token belongs to
 void write_batch(
     Arena const& arena,
     std::mt19937_64& rng,
@@ -102,15 +109,24 @@ void write_batch(
     audio::Tuning const& tuning) {
   auto const tokens = at<tokens_i>(arena);
   auto const targets = at<targets_i>(arena);
+  auto const voices = at<voices_i>(arena);
   std::uniform_int_distribution<size_t> any_piece{0, pieces.size() - 1};
 
   for (uint32_t b = 0; b < batch; ++b) {
     std::vector<audio::Token> const sequence = audio::excerpt(
         rng, pieces[any_piece(rng)], tuning, {.steps = excerpt_steps});
 
+    // voice tokens cycle bass, middle, top; BOS and BAR belong to no voice
+    int32_t voice = 0;
     for (uint32_t t = 0; t < context; ++t) {
+      bool const control =
+          sequence[t] == audio::bos_token || sequence[t] == audio::bar_token;
+
       tokens(b, t) = sequence[t];
       targets(b, t) = sequence[t + 1];
+      voices(b, t) = control ? no_voice : voice;
+      voice = control ? voice
+                      : (voice + 1) % static_cast<int32_t>(audio::voice_count);
     }
   }
 }
@@ -206,11 +222,6 @@ int main(int argc, char** argv) {
   if (resume && !load_weights(arena, memory_plan, weights_path.c_str())) {
     std::fprintf(stderr, "cannot resume from %s\n", weights_path.c_str());
     return 1;
-  }
-
-  auto const positions = at<positions_i>(arena);
-  for (uint32_t t = 0; t < context; ++t) {
-    positions(t) = static_cast<int32_t>(t);
   }
 
   std::FILE* const csv = std::fopen(csv_path.c_str(), "w");
