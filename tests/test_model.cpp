@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <initializer_list>
+#include <limits>
 #include <string_view>
 #include <type_traits>
 
@@ -1351,7 +1352,67 @@ int main() {
       *static_cast<float*>(tensor_at(arena.grads, 62)) == 0.0f,
       "zero_grads clears the gradient regions");
 
+  auto const leaf = [&](std::string_view name) {
+    for (size_t i = 0; i < 63; ++i) {
+      if (dummy_model.nodes[i].spec.name == name) {
+        return static_cast<float*>(tensor_at(arena.regions, i));
+      }
+    }
+
+    return static_cast<float*>(nullptr);
+  };
+
+  fill_leaves(arena, dummy_model, dummy_plan, 42);
+
+  bool gain_is_one = true;
+  bool bias_is_zero = true;
+  for (size_t k = 0; k < 16; ++k) {
+    gain_is_one = gain_is_one && leaf("ln_1.gain")[k] == 1.0f;
+    bias_is_zero = bias_is_zero && leaf("ln_1.bias")[k] == 0.0f;
+  }
+  check(
+      gain_is_one && bias_is_zero && *leaf("ln_eps") == 1e-5f &&
+          *leaf("attn_scale") == 0.25f,
+      "fill_leaves writes ones, zeros and scalars");
+
+  float const* const mask = leaf("causal_mask");
+  float const minus_inf = -std::numeric_limits<float>::infinity();
+  check(
+      mask[0] == 0.0f && mask[1] == minus_inf && mask[7] == minus_inf &&
+          mask[8] == 0.0f && mask[9] == 0.0f && mask[10] == minus_inf &&
+          mask[63] == 0.0f,
+      "fill_leaves masks everything after the diagonal");
+
+  float const* const wte = leaf("wte");
+  float wte_sum = 0.0f;
+  float wte_squares = 0.0f;
+  for (size_t k = 0; k < 512; ++k) {
+    wte_sum += wte[k];
+    wte_squares += wte[k] * wte[k];
+  }
+  float const wte_mean = wte_sum / 512.0f;
+  float const wte_variance = wte_squares / 512.0f - wte_mean * wte_mean;
+  check(
+      wte_mean > -0.004f && wte_mean < 0.004f &&
+          wte_variance > 0.015f * 0.015f && wte_variance < 0.025f * 0.025f,
+      "fill_leaves draws weights with the requested standard deviation");
+
+  float const first_weight = wte[0];
+  float const last_weight = wte[511];
+  fill_leaves(arena, dummy_model, dummy_plan, 42);
+  bool const repeats = wte[0] == first_weight && wte[511] == last_weight;
+  fill_leaves(arena, dummy_model, dummy_plan, 43);
+  check(
+      repeats && wte[0] != first_weight,
+      "fill_leaves repeats for a seed and differs across seeds");
+
 #if defined(HARMONY_BACKEND_CPU)
+  execute_forward<dummy_model, dummy_plan>(arena);
+  float const fresh_loss = *static_cast<float*>(tensor_at(arena.regions, 62));
+  check(
+      fresh_loss > 3.3f && fresh_loss < 3.65f,
+      "a freshly filled model starts at a loss of about log(32)");
+
   fill_dummy(arena);
 
   auto const loss_now = [&] {

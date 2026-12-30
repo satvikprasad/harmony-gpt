@@ -1,9 +1,13 @@
 #pragma once
 
 #include <unistd.h>
+#include <algorithm>
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
+#include <limits>
+#include <random>
 
 #include "planner.h"
 
@@ -65,6 +69,76 @@ void zero_grads(Arena const& a, Plan<N> const& plan) {
   for (size_t i = 0; i < region_count; ++i) {
     if (a.grads[i] != nullptr) {
       std::memset(a.grads[i], 0, plan.region_sz[i]);
+    }
+  }
+}
+
+/*
+ * @brief writes the initial value of every leaf that has a fill: zeros,
+ * ones, a scalar, normal samples with the fill's standard deviation, or a
+ * causal mask (0 on and below the diagonal of the last two axes, -inf above).
+ *
+ * Leaves without a fill, such as inputs, are left alone. The same seed gives
+ * the same weights.
+ */
+template <size_t N>
+void fill_leaves(
+    Arena const& a,
+    Model<N> const& model,
+    Plan<N> const& plan,
+    uint64_t seed) {
+  std::mt19937_64 rng{seed};
+
+  for (size_t i = 0; i < N; ++i) {
+    LayerAttributes const& spec = model.nodes[i].spec;
+    if (spec.fill.kind == Fill::None) {
+      continue;
+    }
+
+    if (spec.dtype != DType::F32) {
+      throw "only f32 leaves can be filled.";
+    }
+
+    Location const loc = plan.locations[i];
+    auto* const values = reinterpret_cast<float*>(
+        static_cast<std::byte*>(a.regions[static_cast<size_t>(loc.reg)]) +
+        loc.offset);
+    size_t const count = element_count(spec.shape);
+
+    switch (spec.fill.kind) {
+      case Fill::Zeros:
+        std::fill_n(values, count, 0.0f);
+        break;
+      case Fill::Ones:
+        std::fill_n(values, count, 1.0f);
+        break;
+      case Fill::Scalar:
+        std::fill_n(values, count, spec.fill.value);
+        break;
+      case Fill::Normal: {
+        std::normal_distribution<float> normal{0.0f, spec.fill.value};
+        for (size_t k = 0; k < count; ++k) {
+          values[k] = normal(rng);
+        }
+        break;
+      }
+      case Fill::CausalMask: {
+        if (spec.shape.rank < 2) {
+          throw "a causal mask needs at least two axes.";
+        }
+
+        size_t const columns = spec.shape.dims[spec.shape.rank - 1];
+        size_t const rows = spec.shape.dims[spec.shape.rank - 2];
+        for (size_t k = 0; k < count; ++k) {
+          size_t const column = k % columns;
+          size_t const row = k / columns % rows;
+          values[k] =
+              column > row ? -std::numeric_limits<float>::infinity() : 0.0f;
+        }
+        break;
+      }
+      case Fill::None:
+        break;
     }
   }
 }
