@@ -713,6 +713,27 @@ constexpr bool visits_in_row_major_order() {
 }
 static_assert(visits_in_row_major_order());
 
+constexpr bool same_layout(Layout<3> a, Layout<3> b) {
+  return a.shape == b.shape && a.stride == b.stride;
+}
+
+static_assert(same_layout(
+    matrices_layout<Layout<4>{{2, 3, 4, 5}, {60, 20, 5, 1}}>(),
+    Layout<3>{{6, 4, 5}, {20, 5, 1}}));
+static_assert(same_layout(
+    matrices_layout<Layout<3>{{2, 4, 5}, {20, 5, 1}}>(),
+    Layout<3>{{2, 4, 5}, {20, 5, 1}}));
+static_assert(same_layout(
+    matrices_layout<Layout<2>{{4, 5}, {5, 1}}>(),
+    Layout<3>{{1, 4, 5}, {0, 5, 1}}));
+static_assert(same_layout(
+    matrices_layout<broadcast_to_layout<
+        Layout<4>{{2, 3, 4, 5}, {60, 20, 5, 1}},
+        Layout<2>{{4, 5}, {5, 1}}>()>(),
+    Layout<3>{{6, 4, 5}, {0, 5, 1}}));
+static_assert(!folds_to_matrices<Layout<1>{{5}, {1}}>());
+static_assert(!folds_to_matrices<Layout<4>{{2, 3, 4, 5}, {0, 20, 5, 1}}>());
+
 /* true if build_model rejects these layers by throwing */
 template <size_t N>
 bool rejects(ModelSpec<N> const& layers) {

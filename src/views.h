@@ -108,6 +108,68 @@ View<T, rows_layout<layout>()> rows(View<T, layout> view) {
 }
 
 /*
+ * @brief Whether matrices_layout can describe a layout: it needs at least
+ * two axes, and each batch axis must step by a whole sweep of the next one.
+ *
+ * @tparam layout the layout to check
+ */
+template <Layout layout>
+constexpr bool folds_to_matrices() {
+  size_t const rank = layout.rank_v;
+  if (rank < 2) {
+    return false;
+  }
+
+  for (size_t k = 0; k + 3 < rank; ++k) {
+    if (layout.stride[k] != layout.stride[k + 1] * layout.shape[k + 1]) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+/*
+ * @brief Converts a rank-R layout into a rank-3 layout (batch, row, column)
+ * that keeps the last two axes and coalesces every axis before them into a
+ * single batch axis, visiting the matrices in the same order.
+ *
+ * The same condition as rows_layout, one axis further out. A rank-2 layout
+ * becomes a single matrix, (1, n, m).
+ *
+ * @tparam layout the layout to fold
+ * @returns new layout
+ */
+template <Layout layout>
+constexpr Layout<3> matrices_layout() {
+  static_assert(
+      folds_to_matrices<layout>(),
+      "matrices_layout: needs at least two axes, and batch axes that fold");
+
+  size_t const R = layout.rank_v;
+
+  std::array<size_t, 3> out_shape{1, layout.shape[R - 2], layout.shape[R - 1]};
+  for (size_t i = 0; i + 2 < R; ++i) {
+    out_shape[0] *= layout.shape[i];
+  }
+
+  std::array<size_t, 3> const out_stride{
+      R > 2 ? layout.stride[R - 3] : 0,
+      layout.stride[R - 2],
+      layout.stride[R - 1]};
+
+  return {
+      .shape = out_shape,
+      .stride = out_stride,
+  };
+}
+
+template <typename T, Layout layout>
+View<T, matrices_layout<layout>()> matrices(View<T, layout> view) {
+  return {view.ptr};
+}
+
+/*
  * @brief compute broadcasted layout when broadcasting B -> A
  *
  * Line up both shapes starting at innermost dimension, and assert that
