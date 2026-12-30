@@ -756,6 +756,66 @@ void check(bool ok, char const* what) {
   failures += ok ? 0 : 1;
 }
 
+void* tensor_at(std::array<void*, region_count> const& regions, size_t i) {
+  Location const loc = dummy_plan.locations[i];
+
+  return static_cast<std::byte*>(regions[static_cast<size_t>(loc.reg)]) +
+      loc.offset;
+}
+
+// writes every parameter, constant and input of the dummy model: fixed
+// pseudo-random weights, the constants' fills, and in-range token ids
+[[maybe_unused]] void fill_dummy(Arena const& arena) {
+  uint32_t state = 12345;
+  auto const uniform = [&] {
+    state = state * 1664525u + 1013904223u;
+    return static_cast<float>(state >> 8) / 16777216.0f * 2.0f - 1.0f;
+  };
+
+  for (size_t i = 0; i < 63; ++i) {
+    LayerAttributes const& spec = dummy_model.nodes[i].spec;
+    size_t const count = element_count(spec.shape);
+
+    if (spec.op == LayerOp::Input) {
+      auto* const ids = static_cast<int32_t*>(tensor_at(arena.regions, i));
+      for (size_t k = 0; k < count; ++k) {
+        ids[k] = spec.name == "positions"
+            ? static_cast<int32_t>(k)
+            : static_cast<int32_t>((k * 7 + 3 + i) % 32);
+      }
+      continue;
+    }
+
+    if (spec.op != LayerOp::Param && spec.op != LayerOp::Const) {
+      continue;
+    }
+
+    auto* const values = static_cast<float*>(tensor_at(arena.regions, i));
+    for (size_t k = 0; k < count; ++k) {
+      switch (spec.fill.kind) {
+        case Fill::Zeros:
+          values[k] = 0.1f * uniform();
+          break;
+        case Fill::Ones:
+          values[k] = 1.0f + 0.1f * uniform();
+          break;
+        case Fill::Scalar:
+          values[k] = spec.fill.value;
+          break;
+        case Fill::Normal:
+          values[k] = 0.3f * uniform();
+          break;
+        case Fill::CausalMask:
+          values[k] =
+              k % spec.shape.dims[1] > k / spec.shape.dims[1] ? -1e9f : 0.0f;
+          break;
+        case Fill::None:
+          break;
+      }
+    }
+  }
+}
+
 } // namespace
 
 int main() {
@@ -1280,6 +1340,83 @@ int main() {
 
   execute_forward<dummy_model, dummy_plan>(arena);
   check(true, "the forward pass runs every node of the dummy model");
+
+  execute_backward<dummy_model, dummy_plan>(arena);
+  check(
+      *static_cast<float*>(tensor_at(arena.grads, 62)) == 1.0f,
+      "the backward pass seeds the loss's gradient with one");
+
+  zero_grads(arena, dummy_plan);
+  check(
+      *static_cast<float*>(tensor_at(arena.grads, 62)) == 0.0f,
+      "zero_grads clears the gradient regions");
+
+#if defined(HARMONY_BACKEND_CPU)
+  fill_dummy(arena);
+
+  auto const loss_now = [&] {
+    execute_forward<dummy_model, dummy_plan>(arena);
+    return *static_cast<float*>(tensor_at(arena.regions, 62));
+  };
+
+  float const loss_value = loss_now();
+  check(
+      loss_value > 2.0f && loss_value < 6.0f,
+      "the dummy model's loss is near log(32) with small random weights");
+
+  zero_grads(arena, dummy_plan);
+  execute_backward<dummy_model, dummy_plan>(arena);
+
+  // compare the backward pass with (loss(w + h) - loss(w - h)) / 2h
+  bool gradients_agree = true;
+  float largest_gradient = 0.0f;
+  size_t params_checked = 0;
+  for (size_t i = 0; i < 63; ++i) {
+    if (dummy_model.nodes[i].spec.op != LayerOp::Param) {
+      continue;
+    }
+
+    size_t const count = element_count(dummy_model.nodes[i].spec.shape);
+    auto* const weights = static_cast<float*>(tensor_at(arena.regions, i));
+    auto const* const grads = static_cast<float*>(tensor_at(arena.grads, i));
+
+    for (size_t k : {size_t{0}, count / 2, count - 1}) {
+      float const analytic = grads[k];
+      float const saved = weights[k];
+      float const h = 1e-2f;
+
+      weights[k] = saved + h;
+      float const up = loss_now();
+      weights[k] = saved - h;
+      float const down = loss_now();
+      weights[k] = saved;
+
+      float const numeric = (up - down) / (2.0f * h);
+      float const error =
+          numeric > analytic ? numeric - analytic : analytic - numeric;
+      float const size = numeric > 0.0f ? numeric : -numeric;
+
+      if (error > 2e-3f + 0.05f * size) {
+        std::printf(
+            "  %.*s[%zu]: backward %g, numeric %g\n",
+            static_cast<int>(dummy_model.nodes[i].spec.name.size()),
+            dummy_model.nodes[i].spec.name.data(),
+            k,
+            static_cast<double>(analytic),
+            static_cast<double>(numeric));
+        gradients_agree = false;
+      }
+
+      largest_gradient = size > largest_gradient ? size : largest_gradient;
+    }
+
+    ++params_checked;
+  }
+
+  check(
+      gradients_agree && params_checked == 16 && largest_gradient > 1e-2f,
+      "the backward pass matches finite differences for every parameter");
+#endif
 
   dealloc(arena, dummy_plan);
 

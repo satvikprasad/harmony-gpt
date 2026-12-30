@@ -71,4 +71,46 @@ void execute_forward(Arena const& arena) {
       arena, std::make_index_sequence<model.nodes.size()>());
 }
 
+template <auto const& model, auto const& plan, size_t I, size_t... K>
+void backward_node(Arena const& arena, std::index_sequence<K...>) {
+  backward<model.nodes[I].spec.op>(
+      arena,
+      TensorAt<model, plan, I>{},
+      TensorAt<model, plan, model.nodes[I].inputs[K]>{}...);
+}
+
+template <auto const& model, auto const& plan, size_t... I>
+void backward_nodes(Arena const& arena, std::index_sequence<I...>) {
+  (backward_node<model, plan, sizeof...(I) - 1 - I>(
+       arena,
+       std::make_index_sequence<input_count(
+           model.nodes[sizeof...(I) - 1 - I])>()),
+   ...);
+}
+
+/*
+ * @brief the backward pass: sets the gradient of the last node to 1 and
+ * calls each node's backward kernel from last to first.
+ *
+ * Kernels add into gradients, so call zero_grads before this unless the
+ * gradients are meant to accumulate. Run execute_forward first; the kernels
+ * read the values it computed.
+ */
+template <auto const& model, auto const& plan>
+void execute_backward(Arena const& arena) {
+  constexpr size_t N = model.nodes.size();
+  using Last = TensorAt<model, plan, N - 1>;
+
+  static_assert(
+      has_grad(Last::location_v.reg),
+      "execute_backward: the last node needs a gradient to start from");
+
+  auto* const seed = grad(arena, Last{});
+  for (size_t i = 0; i < element_count(model.nodes[N - 1].spec.shape); ++i) {
+    seed[i] = 1;
+  }
+
+  backward_nodes<model, plan>(arena, std::make_index_sequence<N>());
+}
+
 } // namespace harmony

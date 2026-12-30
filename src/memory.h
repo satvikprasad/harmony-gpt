@@ -3,6 +3,7 @@
 #include <unistd.h>
 #include <array>
 #include <cstddef>
+#include <cstring>
 
 #include "planner.h"
 
@@ -55,6 +56,15 @@ void dealloc(Arena const& a, Plan<N> const& plan) {
 
     if (a.grads[i] != nullptr) {
       unmap_region(a.grads[i], plan.region_sz[i]);
+    }
+  }
+}
+
+template <size_t N>
+void zero_grads(Arena const& a, Plan<N> const& plan) {
+  for (size_t i = 0; i < region_count; ++i) {
+    if (a.grads[i] != nullptr) {
+      std::memset(a.grads[i], 0, plan.region_sz[i]);
     }
   }
 }
