@@ -159,4 +159,21 @@ constexpr void for_each_index(F&& f, I... i) {
   }
 }
 
+/*
+ * @brief walks several views together: calls f(first(i...), rest(i...)...)
+ * once for every index. Each argument is a reference to that view's element,
+ * so f can write through any of them.
+ *
+ * All views must have the same shape; broadcast the smaller ones first.
+ */
+template <typename F, typename V, typename... Vs>
+void for_each_element(F&& f, V first, Vs... rest) {
+  static_assert(
+      ((V::layout_v.shape == Vs::layout_v.shape) && ...),
+      "for_each_element: views must have the same shape");
+
+  for_each_index<V::layout_v>(
+      [&](auto... i) { f(first(i...), rest(i...)...); });
+}
+
 } // namespace harmony

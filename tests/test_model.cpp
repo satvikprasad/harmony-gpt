@@ -848,6 +848,21 @@ int main() {
           column(0, 2) == 100.0f && column(1, 0) == 200.0f,
       "broadcast_to reads a smaller view through the target's indices");
 
+  float lhs_data[6]{1, 2, 3, 4, 5, 6};
+  float sum_data[6]{};
+  View<float, grid_layout> const lhs{lhs_data};
+  View<float, grid_layout> const sum{sum_data};
+  for_each_element(
+      [](float& r, float x, float y, float z) { r = x + y + z; },
+      sum,
+      lhs,
+      bias,
+      column);
+  check(
+      sum_data[0] == 111.0f && sum_data[2] == 133.0f && sum_data[3] == 214.0f &&
+          sum_data[5] == 236.0f,
+      "for_each_element walks same-shaped views together");
+
   execute_forward<dummy_model, dummy_plan>(arena);
   check(true, "the forward pass runs every node of the dummy model");
 
