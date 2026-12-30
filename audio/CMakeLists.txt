@@ -13,3 +13,5 @@ add_library(harmony::audio ALIAS harmony_audio)
 
 target_include_directories(harmony_audio INTERFACE ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_features(harmony_audio INTERFACE cxx_std_23)
+
+add_subdirectory(tests)
