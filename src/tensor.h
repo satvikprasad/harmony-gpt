@@ -19,11 +19,17 @@ struct Location {
 
 template <size_t R>
 struct Layout {
+  static constexpr size_t rank_v = R;
+
   std::array<size_t, R> shape;
   std::array<size_t, R> stride;
 };
 
 template <typename T, Layout layout, Location location>
-struct Tensor {};
+struct Tensor {
+  using element = T;
+  static constexpr auto layout_v = layout;
+  static constexpr auto location_v = location;
+};
 
 } // namespace harmony
