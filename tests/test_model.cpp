@@ -1,12 +1,16 @@
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <initializer_list>
 #include <string_view>
+#include <type_traits>
 
+#include "execute.h"
 #include "memory.h"
 #include "model.h"
 #include "planner.h"
+#include "tensor.h"
 
 using namespace harmony;
 
@@ -647,6 +651,31 @@ static_assert(region_size(Region::Const) == 384);
 static_assert(region_size(Region::Inp) == 160);
 static_assert(region_size(Region::Actvt) == 40964);
 
+template <size_t I>
+using DummyTensor = TensorAt<dummy_model, dummy_plan, I>;
+
+static_assert(std::is_same_v<
+              DummyTensor<index_of("logits")>,
+              Tensor<
+                  float,
+                  Layout<3>{{2, 8, 32}, {256, 32, 1}},
+                  Location{Region::Actvt, location_of("logits").offset}>>);
+static_assert(
+    std::is_same_v<
+        DummyTensor<index_of("tokens")>,
+        Tensor<int32_t, Layout<2>{{2, 8}, {8, 1}}, Location{Region::Inp, 0}>>);
+static_assert(std::is_same_v<
+              DummyTensor<index_of("wpe")>,
+              Tensor<
+                  float,
+                  Layout<2>{{8, 16}, {16, 1}},
+                  Location{Region::Wgt, 2048}>>);
+static_assert(std::is_same_v<
+              DummyTensor<index_of("ln_eps")>,
+              Tensor<float, Layout<0>{}, Location{Region::Const, 0}>>);
+static_assert(StaticTensor<DummyTensor<index_of("wte")>>);
+static_assert(std::is_empty_v<DummyTensor<index_of("wte")>>);
+
 /* true if build_model rejects these layers by throwing */
 template <size_t N>
 bool rejects(ModelSpec<N> const& layers) {
@@ -735,6 +764,23 @@ int main() {
   check(
       weights[count - 1] == 1.0f && weight_grads[count - 1] == 2.0f,
       "a region and its twin are separate, writable memory");
+
+  DummyTensor<index_of("wpe")> const wpe{};
+  DummyTensor<index_of("tokens")> const tokens{};
+  check(
+      reinterpret_cast<std::byte*>(data(arena, wpe)) ==
+              static_cast<std::byte*>(arena.regions[wgt]) + 2048 &&
+          reinterpret_cast<std::byte*>(grad(arena, wpe)) ==
+              static_cast<std::byte*>(arena.grads[wgt]) + 2048,
+      "a tensor resolves to its region plus its offset, for data and grad");
+  check(
+      static_cast<void*>(data(arena, tokens)) ==
+              arena.regions[static_cast<size_t>(Region::Inp)] &&
+          grad(arena, tokens) == nullptr,
+      "a tensor in a region without a twin has no gradient");
+
+  execute_forward<dummy_model, dummy_plan>(arena);
+  check(true, "the forward pass runs every node of the dummy model");
 
   dealloc(arena, dummy_plan);
 

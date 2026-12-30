@@ -1,5 +1,6 @@
 #include <cstdio>
 
+#include "execute.h"
 #include "memory.h"
 #include "model.h"
 #include "planner.h"
@@ -50,6 +51,7 @@ int main() {
   }
 
   auto arena = alloc(memory_plan);
+  execute_forward<model, memory_plan>(arena);
   dealloc(arena, memory_plan);
 
   return 0;
