@@ -5,10 +5,12 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <initializer_list>
 #include <limits>
 #include <random>
+#include <vector>
 
 #include "planner.h"
 
@@ -160,6 +162,56 @@ void fill_leaves(
         break;
     }
   }
+}
+
+/*
+ * @brief writes the weight region to a file: its size, then its bytes.
+ *
+ * @returns false if the file could not be written
+ */
+template <size_t N>
+bool save_weights(Arena const& a, Plan<N> const& plan, char const* path) {
+  std::FILE* const file = std::fopen(path, "wb");
+  if (file == nullptr) {
+    return false;
+  }
+
+  size_t const wgt = static_cast<size_t>(Region::Wgt);
+  uint64_t const size = plan.region_sz[wgt];
+  bool const written = std::fwrite(&size, sizeof size, 1, file) == 1 &&
+      std::fwrite(a.regions[wgt], 1, size, file) == size;
+
+  return std::fclose(file) == 0 && written;
+}
+
+/*
+ * @brief reads weights that save_weights wrote for a model with the same
+ * plan.
+ *
+ * @returns false, leaving the weights alone, if the file is missing or was
+ * written for a weight region of another size
+ */
+template <size_t N>
+bool load_weights(Arena const& a, Plan<N> const& plan, char const* path) {
+  std::FILE* const file = std::fopen(path, "rb");
+  if (file == nullptr) {
+    return false;
+  }
+
+  size_t const wgt = static_cast<size_t>(Region::Wgt);
+  uint64_t size = 0;
+  std::vector<std::byte> bytes(plan.region_sz[wgt]);
+  bool const read = std::fread(&size, sizeof size, 1, file) == 1 &&
+      size == bytes.size() &&
+      std::fread(bytes.data(), 1, bytes.size(), file) == bytes.size() &&
+      std::fgetc(file) == EOF;
+  std::fclose(file);
+
+  if (read) {
+    std::memcpy(a.regions[wgt], bytes.data(), bytes.size());
+  }
+
+  return read;
 }
 
 template <typename T, Layout layout, Location location>

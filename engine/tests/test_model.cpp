@@ -2,8 +2,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <filesystem>
 #include <initializer_list>
 #include <limits>
+#include <string>
 #include <string_view>
 #include <type_traits>
 
@@ -845,7 +847,7 @@ void* tensor_at(std::array<void*, region_count> const& regions, size_t i) {
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
   // the compile-time result and a run-time call agree
   Model<4> const at_run_time = build_model(chain);
   bool same = true;
@@ -1580,6 +1582,33 @@ int main() {
       loss_now() < loss_before - 0.5f,
       "adamw lowers the loss on a fixed batch");
 #endif
+
+  // checkpoints
+  std::string const weights_file =
+      ((argc > 1 ? std::filesystem::path(argv[1])
+                 : std::filesystem::temp_directory_path()) /
+       "test_model_weights.bin")
+          .string();
+  fill_leaves(arena, dummy_model, dummy_plan, 5);
+  float const saved_first = wte_view(0, 0);
+  float const saved_last = *leaf("w_head");
+  bool const saved = save_weights(arena, dummy_plan, weights_file.c_str());
+  fill_leaves(arena, dummy_model, dummy_plan, 6);
+  bool const changed = wte_view(0, 0) != saved_first;
+  bool const loaded = load_weights(arena, dummy_plan, weights_file.c_str());
+  check(
+      saved && changed && loaded && wte_view(0, 0) == saved_first &&
+          *leaf("w_head") == saved_last,
+      "saved weights load back exactly");
+
+  constexpr auto other_plan = plan(deep_model);
+  Arena other = alloc(other_plan);
+  check(
+      !load_weights(other, other_plan, weights_file.c_str()) &&
+          !load_weights(arena, dummy_plan, "/no/such/weights.bin") &&
+          !save_weights(arena, dummy_plan, "/no/such/folder/weights.bin"),
+      "weights for another model, or a missing file, are refused");
+  dealloc(other, other_plan);
 
   dealloc(arena, dummy_plan);
 
