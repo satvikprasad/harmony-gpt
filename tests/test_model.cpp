@@ -961,6 +961,30 @@ int main() {
 
   backward<LayerOp::Mul>(kernel_arena, Result{}, Matrix{}, Matrix{});
   check(matrix_grad[5] == 144.0f, "backward accumulates into a gradient");
+
+  using Table =
+      Tensor<float, Layout<2>{{3, 2}, {2, 1}}, Location{Region::Wgt, 0}>;
+  using Indices =
+      Tensor<int32_t, Layout<2>{{2, 2}, {2, 1}}, Location{Region::Inp, 0}>;
+  using Gathered = Tensor<
+      float,
+      Layout<3>{{2, 2, 2}, {4, 2, 1}},
+      Location{Region::Actvt, 0}>;
+
+  float table_data[6]{10, 11, 20, 21, 30, 31};
+  int32_t index_data[4]{2, 0, 2, 2};
+  float gathered_data[8]{};
+  Arena gather_arena{};
+  gather_arena.regions[static_cast<size_t>(Region::Wgt)] = table_data;
+  gather_arena.regions[static_cast<size_t>(Region::Inp)] = index_data;
+  gather_arena.regions[static_cast<size_t>(Region::Actvt)] = gathered_data;
+
+  forward<LayerOp::Gather>(gather_arena, Gathered{}, Table{}, Indices{});
+  check(
+      gathered_data[0] == 30.0f && gathered_data[1] == 31.0f &&
+          gathered_data[2] == 10.0f && gathered_data[3] == 11.0f &&
+          gathered_data[4] == 30.0f && gathered_data[7] == 31.0f,
+      "gather copies the table row each index names");
 #endif
 
   execute_forward<dummy_model, dummy_plan>(arena);

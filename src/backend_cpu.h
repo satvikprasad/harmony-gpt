@@ -1,8 +1,11 @@
 #pragma once
 
 #include <algorithm>
+#include <cassert>
 #include <cmath>
+#include <cstdint>
 #include <functional>
+#include <ranges>
 #include <type_traits>
 #include "backend.h"
 #include "tensor.h"
@@ -102,7 +105,60 @@ struct Kernel<LayerOp::Const> {
 template <>
 struct Kernel<LayerOp::Gather> {
   template <StaticTensor Out, StaticTensor A, StaticTensor B>
-  static void forward(Arena const&, Out, A, B) {}
+  static void check_shapes() {
+    constexpr auto out_layout = Out::layout_v;
+    constexpr auto table_layout = A::layout_v;
+    constexpr auto idx_layout = B::layout_v;
+
+    static_assert(
+        std::is_same_v<typename B::element, int32_t>,
+        "gather: indices must be int32");
+    static_assert(
+        std::is_same_v<typename Out::element, typename A::element>,
+        "gather: out and table must have the same element type");
+    static_assert(
+        table_layout.rank_v == 2, "gather: table must be (rows, width)");
+    static_assert(
+        out_layout.rank_v == idx_layout.rank_v + 1,
+        "gather: out has one more axis than indices");
+    static_assert(
+        out_layout.shape.back() == table_layout.shape[1],
+        "gather: out's last axis must be the table's width");
+    static_assert(
+        std::ranges::equal(
+            out_layout.shape | std::views::take(idx_layout.rank_v),
+            idx_layout.shape),
+        "gather: out's leading axes must match indices");
+  }
+
+  template <StaticTensor Out, StaticTensor A, StaticTensor B>
+  static void forward(Arena const& arena, Out out, A a, B b) {
+    constexpr auto table_layout = A::layout_v;
+    constexpr auto idx_layout = B::layout_v;
+
+    check_shapes<Out, A, B>();
+
+    auto const out_view = rows(view(arena, out));
+    auto const table_view = view(arena, a);
+    auto const idx_view = view(arena, b);
+
+    size_t const width = table_layout.shape[1];
+    size_t r = 0;
+
+    // for each entry in the indices table, compute the corresponding
+    // row, and find it in the table -> use row view of out to fill it
+    // correctly
+    for_each_index<idx_layout>([&](auto... i) {
+      auto const row = static_cast<size_t>(idx_view(i...));
+      assert(row < table_layout.shape[0] && "gather: index out of range");
+
+      for (size_t c = 0; c < width; ++c) {
+        out_view(r, c) = table_view(row, c);
+      }
+
+      r++;
+    });
+  }
 
   template <StaticTensor Out, StaticTensor A, StaticTensor B>
   static void backward(Arena const&, Out, A, B) {}
