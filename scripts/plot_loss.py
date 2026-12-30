@@ -1,0 +1,58 @@
+# /// script
+# requires-python = ">=3.10"
+# dependencies = ["matplotlib"]
+# ///
+"""Plots the loss curve that harmony-gpt writes while it trains.
+
+    uv run scripts/plot_loss.py loss.csv --perfect 0.758 --guess 3.466
+
+The csv has a header and one "step,loss" row per training step. The picture
+is saved next to the csv unless --out says otherwise.
+"""
+
+import argparse
+import csv
+from pathlib import Path
+
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+
+
+def read_losses(path):
+    with open(path, newline="") as f:
+        rows = list(csv.DictReader(f))
+
+    return [int(r["step"]) for r in rows], [float(r["loss"]) for r in rows]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("csv", type=Path, nargs="?", default=Path("loss.csv"))
+    parser.add_argument("--out", type=Path, help="picture to write")
+    parser.add_argument("--perfect", type=float, help="loss of a perfect model")
+    parser.add_argument("--guess", type=float, help="loss of a uniform guess")
+    args = parser.parse_args()
+
+    steps, losses = read_losses(args.csv)
+    out = args.out or args.csv.with_suffix(".png")
+
+    plt.plot(steps, losses, label="loss")
+    if args.guess is not None:
+        plt.axhline(args.guess, linestyle="--", color="C1", label="guessing")
+    if args.perfect is not None:
+        plt.axhline(
+            args.perfect, linestyle="--", color="C2", label="perfect model"
+        )
+
+    plt.title("Training loss per step")
+    plt.xlabel("step")
+    plt.ylabel("cross-entropy loss")
+    plt.legend()
+    plt.savefig(out)
+    print(f"wrote {out}")
+
+
+if __name__ == "__main__":
+    main()
