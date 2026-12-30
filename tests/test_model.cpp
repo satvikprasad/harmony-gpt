@@ -1192,6 +1192,8 @@ int main() {
       Tensor<float, Layout<2>{{2, 3}, {3, 1}}, Location{Region::Actvt, 0}>;
   using Means =
       Tensor<float, Layout<2>{{2, 1}, {1, 1}}, Location{Region::Actvt, 64}>;
+  using Probs =
+      Tensor<float, Layout<2>{{2, 3}, {3, 1}}, Location{Region::Actvt, 64}>;
 
   alignas(64) float reduce_actvt[32]{1, 2, 3, 4, 5, 9};
   alignas(64) float reduce_grad[32]{};
@@ -1212,6 +1214,16 @@ int main() {
       reduce_grad[0] == 1.0f && reduce_grad[2] == 1.0f &&
           reduce_grad[3] == 2.0f && reduce_grad[5] == 2.0f,
       "mean backward spreads the gradient evenly over the row");
+
+  reduce_actvt[3] = 1000.0f;
+  reduce_actvt[4] = 1001.0f;
+  reduce_actvt[5] = 1002.0f;
+  forward<LayerOp::Softmax>(reduce_arena, Probs{}, Grid23{});
+  check(
+      near(reduced[0], 0.0900306f) && near(reduced[1], 0.2447285f) &&
+          near(reduced[2], 0.6652410f) && near(reduced[3], 0.0900306f) &&
+          near(reduced[5], 0.6652410f),
+      "softmax normalises each row and survives large inputs");
 #endif
 
   float square_data[6]{1, 2, 3, 4, 5, 6};

@@ -612,19 +612,16 @@ struct Kernel<LayerOp::Softmax> {
                  inner = a_rows.layout_v.shape[1];
 
     for (size_t i = 0; i < outer; ++i) {
-      // find global max, and accumulate denominator
-      T global_max{std::numeric_limits<T>::lowest()};
-      T denom{};
+      T const global_max =
+          reduce(a_rows, i, std::numeric_limits<T>::lowest(), [](T acc, T x) {
+            return std::max(acc, x);
+          });
 
-      for (size_t j = 0; j < inner; ++j) {
-        global_max = std::max(global_max, a_rows(i, j));
-      }
-
-      // accumulate denom
       for (size_t j = 0; j < inner; ++j) {
         out_rows(i, j) = std::exp(a_rows(i, j) - global_max);
-        denom += out_rows(i, j);
       }
+
+      T const denom = reduce(out_rows, i, T{}, std::plus<>{});
 
       // divide by denominator
       for (size_t j = 0; j < inner; ++j) {
