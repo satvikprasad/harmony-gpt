@@ -1,6 +1,11 @@
 #pragma once
 
+#include <algorithm>
+#include <cmath>
+#include <type_traits>
 #include "backend.h"
+#include "tensor.h"
+#include "views.h"
 
 namespace harmony {
 
@@ -138,7 +143,44 @@ struct Kernel<LayerOp::Mean> {
 template <>
 struct Kernel<LayerOp::Softmax> {
   template <StaticTensor Out, StaticTensor A>
-  static void forward(Arena const&, Out, A) {}
+  static void forward(Arena const& arena, Out out_tensor, A a_tensor) {
+    static_assert(
+        std::is_same_v<typename A::element, typename Out::element>,
+        "softmax: out must have a's dtype");
+    static_assert(
+        a_tensor.layout_v.shape == out_tensor.layout_v.shape,
+        "softmax: out must have a's shape");
+
+    using T = typename A::element;
+
+    auto const a_view = view(arena, a_tensor);
+    auto const out_view = view(arena, out_tensor);
+
+    auto const a_rows = rows(a_view), out_rows = rows(out_view);
+    size_t const outer = a_rows.layout_v.shape[0],
+                 inner = a_rows.layout_v.shape[1];
+
+    for (size_t i = 0; i < outer; ++i) {
+      // find global max, and accumulate denominator
+      T global_max{std::numeric_limits<T>::lowest()};
+      T denom{};
+
+      for (size_t j = 0; j < inner; ++j) {
+        global_max = std::max(global_max, a_rows(i, j));
+      }
+
+      // accumulate denom
+      for (size_t j = 0; j < inner; ++j) {
+        out_rows(i, j) = std::exp(a_rows(i, j) - global_max);
+        denom += out_rows(i, j);
+      }
+
+      // divide by denominator
+      for (size_t j = 0; j < inner; ++j) {
+        out_rows(i, j) /= denom;
+      }
+    }
+  }
 
   template <StaticTensor Out, StaticTensor A>
   static void backward(Arena const&, Out, A) {}
