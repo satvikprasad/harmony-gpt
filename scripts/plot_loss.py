@@ -14,8 +14,10 @@ With --watch the figure opens in a window and is redrawn as the csvs grow:
 
     uv run scripts/plot_loss.py run/loss.csv --guess 6.1841 --watch
 
-Each csv has a header and one "step,loss" row per training step. A
-held_out_loss column, filled on some rows, is drawn as a second line. The picture
+Each csv has a header and one "step,loss" row per training step. The loss of
+every step is drawn faintly, with the mean of the last 100 steps, or of
+--smooth steps, over it; --smooth 1 draws only the steps. A held_out_loss column, filled on some rows, is drawn as a
+second line, as measured. The picture
 is saved next to the first csv unless --out says otherwise.
 """
 
@@ -52,6 +54,18 @@ def column(rows, name):
     return steps, values
 
 
+def smoothed(values, window):
+    """Each value replaced by the mean of it and up to window - 1 before it."""
+    out, total = [], 0.0
+    for i, value in enumerate(values):
+        total += value
+        if i >= window:
+            total -= values[i - window]
+        out.append(total / min(i + 1, window))
+
+    return out
+
+
 def draw(plt, args, labels):
     plt.clf()
 
@@ -60,7 +74,17 @@ def draw(plt, args, labels):
         steps, losses = column(rows, "loss")
         if not losses:
             continue
-        plt.plot(steps, losses, label=label)
+        if args.smooth > 1:
+            # every step, faintly, behind its running mean in the same colour
+            (raw,) = plt.plot(steps, losses, alpha=0.3)
+            plt.plot(
+                steps,
+                smoothed(losses, args.smooth),
+                color=raw.get_color(),
+                label=label,
+            )
+        else:
+            plt.plot(steps, losses, label=label)
 
         held_steps, held_out = column(rows, "held_out_loss")
         if held_out:
@@ -74,8 +98,14 @@ def draw(plt, args, labels):
         )
     if args.logx:
         plt.xscale("log")
+    if args.logy:
+        plt.yscale("log")
 
-    plt.title("Training loss per step")
+    plt.title(
+        f"Training loss, mean of {args.smooth} steps"
+        if args.smooth > 1
+        else "Training loss per step"
+    )
     plt.xlabel("step")
     plt.ylabel("cross-entropy loss")
     plt.legend()
@@ -86,6 +116,15 @@ def main():
     parser.add_argument("csv", type=Path, nargs="*", default=[Path("loss.csv")])
     parser.add_argument("--labels", nargs="*", help="one name per csv")
     parser.add_argument("--logx", action="store_true", help="log step axis")
+    parser.add_argument("--logy", action="store_true", help="log loss axis")
+    parser.add_argument(
+        "--smooth",
+        type=int,
+        default=100,
+        metavar="STEPS",
+        help="draw the mean of this many steps over the loss of every step, "
+        "100 unless given; 1 draws only the steps",
+    )
     parser.add_argument("--out", type=Path, help="picture to write")
     parser.add_argument("--perfect", type=float, help="loss of a perfect model")
     parser.add_argument("--guess", type=float, help="loss of a uniform guess")
