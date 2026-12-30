@@ -192,6 +192,51 @@ static_assert(
     index_of(deep_model, "h2.resid_2"));
 static_assert(index_of(dummy_model, "ln_1.gain") == 11);
 
+// rotary positions and a voice table change the embedding and each block
+constexpr auto rope_spec =
+    make_gpt_spec<2, GptFeatures{.rope = true, .voices = true}>(2, 8, 16, 32);
+constexpr auto rope_model = build_model(rope_spec);
+static_assert(rope_spec.size() == 11 + 2 * 51 + 3);
+static_assert(index_of(rope_model, "voices") == 2);
+static_assert(
+    rope_model.nodes[index_of(rope_model, "embed")].inputs[1] ==
+    index_of(rope_model, "voice_emb"));
+static_assert(
+    rope_model.nodes[index_of(rope_model, "h1.attn.scores")].inputs[0] ==
+    index_of(rope_model, "h1.attn.q_rot"));
+static_assert(
+    rope_model.nodes[index_of(rope_model, "h1.attn.k_t")].inputs[0] ==
+    index_of(rope_model, "h1.attn.k_rot"));
+static_assert(
+    rope_model.nodes[index_of(rope_model, "h0.attn.q_rot")].spec.op ==
+    LayerOp::Rope);
+static_assert(param_count(rope_model) == 512 + 64 + 2 * 3'232 + 512);
+
+constexpr bool has_node(auto const& model, std::string_view name) {
+  for (Node const& node : model.nodes) {
+    if (node.spec.name == name) {
+      return true;
+    }
+  }
+
+  return false;
+}
+static_assert(
+    !has_node(rope_model, "wpe") && !has_node(rope_model, "positions"));
+static_assert(has_node(dummy_model, "wpe") && !has_node(dummy_model, "voices"));
+
+constexpr auto bare_spec =
+    make_gpt_spec<1, GptFeatures{.rope = true}>(2, 8, 16, 32);
+constexpr auto bare_model = build_model(bare_spec);
+static_assert(
+    bare_model.nodes[index_of(bare_model, "ln_1.mean")].inputs[0] ==
+    index_of(bare_model, "tok_emb"));
+constexpr auto both_spec =
+    make_gpt_spec<1, GptFeatures{.voices = true}>(2, 8, 16, 32);
+constexpr auto both_model = build_model(both_spec);
+static_assert(
+    both_model.nodes[index_of(both_model, "embed")].inputs[0] ==
+    index_of(both_model, "tok_pos"));
 static_assert(index_of(dummy_model, "loss") == 62);
 static_assert(dummy_model.nodes.size() == dummy_spec.size());
 
@@ -788,6 +833,101 @@ int failures = 0;
 void check(bool ok, char const* what) {
   std::printf("%s %s\n", ok ? "PASS" : "FAIL", what);
   failures += ok ? 0 : 1;
+}
+
+// fills a model with fixed pseudo-random weights and in-range inputs, runs
+// it both ways, and compares three gradients of every parameter with
+// (loss(w + h) - loss(w - h)) / 2h
+template <auto const& model, auto const& plan>
+[[maybe_unused]] bool gradients_match(int32_t vocab) {
+  size_t const count = model.nodes.size();
+  Arena const arena = alloc(plan);
+  fill_leaves(arena, model, plan, 3);
+
+  auto const at = [&](std::array<void*, region_count> const& regions,
+                      size_t i) {
+    Location const loc = plan.locations[i];
+    return static_cast<std::byte*>(regions[static_cast<size_t>(loc.reg)]) +
+        loc.offset;
+  };
+
+  uint32_t state = 777;
+  auto const uniform = [&] {
+    state = state * 1664525u + 1013904223u;
+    return static_cast<float>(state >> 8) / 16777216.0f * 2.0f - 1.0f;
+  };
+
+  for (size_t i = 0; i < count; ++i) {
+    LayerAttributes const& spec = model.nodes[i].spec;
+    size_t const elements = element_count(spec.shape);
+
+    if (spec.op == LayerOp::Input) {
+      auto* const ids = reinterpret_cast<int32_t*>(at(arena.regions, i));
+      for (size_t k = 0; k < elements; ++k) {
+        ids[k] = spec.name == "positions" ? static_cast<int32_t>(k)
+            : spec.name == "voices"
+            ? static_cast<int32_t>(k % 4)
+            : static_cast<int32_t>(
+                  (k * 7 + 3 + i) % static_cast<size_t>(vocab));
+      }
+    } else if (spec.op == LayerOp::Param) {
+      auto* const values = reinterpret_cast<float*>(at(arena.regions, i));
+      for (size_t k = 0; k < elements; ++k) {
+        values[k] = values[k] * 10.0f + 0.1f * uniform();
+      }
+    }
+  }
+
+  auto const loss = [&] {
+    execute_forward<model, plan>(arena);
+    return *reinterpret_cast<float*>(at(arena.regions, count - 1));
+  };
+
+  loss();
+  zero_grads(arena, plan);
+  execute_backward<model, plan>(arena);
+
+  bool agree = true;
+  float largest = 0.0f;
+  for (size_t i = 0; i < count; ++i) {
+    if (model.nodes[i].spec.op != LayerOp::Param) {
+      continue;
+    }
+
+    size_t const elements = element_count(model.nodes[i].spec.shape);
+    auto* const weights = reinterpret_cast<float*>(at(arena.regions, i));
+    auto const* const grads = reinterpret_cast<float*>(at(arena.grads, i));
+
+    for (size_t k : {size_t{0}, elements / 2, elements - 1}) {
+      float const analytic = grads[k];
+      float const saved = weights[k];
+      float const h = 1e-2f;
+
+      weights[k] = saved + h;
+      float const up = loss();
+      weights[k] = saved - h;
+      float const down = loss();
+      weights[k] = saved;
+
+      float const numeric = (up - down) / (2.0f * h);
+      float const size = std::abs(numeric);
+      if (std::abs(numeric - analytic) > 2e-3f + 0.05f * size) {
+        std::printf(
+            "  %.*s[%zu]: backward %g, numeric %g\n",
+            static_cast<int>(model.nodes[i].spec.name.size()),
+            model.nodes[i].spec.name.data(),
+            k,
+            static_cast<double>(analytic),
+            static_cast<double>(numeric));
+        agree = false;
+      }
+      largest = std::max(largest, size);
+    }
+  }
+
+  dealloc(arena, plan);
+
+  return agree && largest > 1e-2f;
 }
 
 void* tensor_at(std::array<void*, region_count> const& regions, size_t i) {
@@ -1676,6 +1816,14 @@ int main(int argc, char** argv) {
   check(
       loss_now() < loss_before - 0.5f,
       "adamw lowers the loss on a fixed batch");
+#endif
+
+#if defined(HARMONY_BACKEND_CPU)
+  static constexpr auto rope_plan = plan(rope_model);
+  check(
+      (gradients_match<rope_model, rope_plan>(32)),
+      "two blocks with rotary positions and a voice table match finite "
+      "differences");
 #endif
 
   // checkpoints

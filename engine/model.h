@@ -313,7 +313,8 @@ constexpr std::array<LayerSpec, (N + ...)> concat(
 
 // one transformer block reading `in`: attention, then a feed-forward layer,
 // each behind a layer norm and added back. Its output is p + "resid_2".
-template <Text p>
+// With Rope, queries and keys are turned by their positions before they meet.
+template <Text p, bool Rope>
 constexpr auto
 make_block(uint32_t B, uint32_t T, uint32_t C, std::string_view in) {
   using namespace make;
@@ -322,7 +323,7 @@ make_block(uint32_t B, uint32_t T, uint32_t C, std::string_view in) {
 
   constexpr FillSpec weight = normal(0.02f);
 
-  return std::to_array<LayerSpec>({
+  auto const before = std::to_array<LayerSpec>({
       param(scoped<p, "ln_1.gain">, shape({C}), ones()),
       param(scoped<p, "ln_1.bias">, shape({C}), zeros()),
       op(scoped<p, "ln_1.mean">, LayerOp::Mean, {in}, shape({B, T, 1})),
@@ -374,13 +375,18 @@ make_block(uint32_t B, uint32_t T, uint32_t C, std::string_view in) {
          LayerOp::MatMul,
          {scoped<p, "ln_1">, scoped<p, "attn.wv">},
          shape({B, T, C})),
-      op(scoped<p, "attn.k_t">,
-         LayerOp::Transpose,
-         {scoped<p, "attn.k">},
-         shape({B, C, T})),
+  });
+
+  std::string_view const q =
+      Rope ? scoped<p, "attn.q_rot"> : scoped<p, "attn.q">;
+  std::string_view const k =
+      Rope ? scoped<p, "attn.k_rot"> : scoped<p, "attn.k">;
+
+  auto const after = std::to_array<LayerSpec>({
+      op(scoped<p, "attn.k_t">, LayerOp::Transpose, {k}, shape({B, C, T})),
       op(scoped<p, "attn.scores">,
          LayerOp::MatMul,
-         {scoped<p, "attn.q">, scoped<p, "attn.k_t">},
+         {q, scoped<p, "attn.k_t">},
          shape({B, T, T})),
       op(scoped<p, "attn.scaled">,
          LayerOp::Mul,
@@ -483,39 +489,142 @@ make_block(uint32_t B, uint32_t T, uint32_t C, std::string_view in) {
          {scoped<p, "resid_1">, scoped<p, "mlp.proj">},
          shape({B, T, C})),
   });
+
+  if constexpr (Rope) {
+    return concat(
+        before,
+        std::to_array<LayerSpec>({
+            op(q, LayerOp::Rope, {scoped<p, "attn.q">}, shape({B, T, C})),
+            op(k, LayerOp::Rope, {scoped<p, "attn.k">}, shape({B, T, C})),
+        }),
+        after);
+  } else {
+    return concat(before, after);
+  }
 }
 
+struct GptFeatures {
+  // rotary positions inside attention, in place of a learned vector per
+  // position added to the embedding
+  bool rope = false;
+  // a learned vector for the voice each token belongs to, from a `voices`
+  // input holding 0, 1 or 2, or 3 for a token that belongs to none
+  bool voices = false;
+};
+
 // token ids to a loss, through `Blocks` blocks of one attention head each
-template <size_t Blocks = 1>
+template <size_t Blocks = 1, GptFeatures features = {}>
 constexpr auto make_gpt_spec(uint32_t B, uint32_t T, uint32_t C, uint32_t V) {
   using namespace make;
 
   constexpr FillSpec weight = normal(0.02f);
+  constexpr bool positions = !features.rope;
+  constexpr bool voices = features.voices;
 
-  auto const head = std::to_array<LayerSpec>({
-      input("tokens", DType::I32, shape({B, T})),
-      input("targets", DType::I32, shape({B, T})),
-      input("positions", DType::I32, shape({T})),
+  auto const inputs = [&] {
+    auto const always = std::to_array<LayerSpec>({
+        input("tokens", DType::I32, shape({B, T})),
+        input("targets", DType::I32, shape({B, T})),
+    });
+    auto const position_ids = std::to_array<LayerSpec>({
+        input("positions", DType::I32, shape({T})),
+    });
+    auto const voice_ids = std::to_array<LayerSpec>({
+        input("voices", DType::I32, shape({B, T})),
+    });
 
+    if constexpr (positions && voices) {
+      return concat(always, position_ids, voice_ids);
+    } else if constexpr (positions) {
+      return concat(always, position_ids);
+    } else if constexpr (voices) {
+      return concat(always, voice_ids);
+    } else {
+      return always;
+    }
+  }();
+
+  auto const constants = std::to_array<LayerSpec>({
       constant("ln_eps", shape({}), scalar(1e-5f)),
       constant(
           "attn_scale", shape({}), scalar(inv_sqrt(static_cast<float>(C)))),
       constant("causal_mask", shape({T, T}), causal_mask()),
-
-      param("wte", shape({V, C}), weight),
-      param("wpe", shape({T, C}), weight),
-      op("tok_emb", LayerOp::Gather, {"wte", "tokens"}, shape({B, T, C})),
-      op("pos_emb", LayerOp::Gather, {"wpe", "positions"}, shape({T, C})),
-      op("embed", LayerOp::Add, {"tok_emb", "pos_emb"}, shape({B, T, C})),
   });
+
+  // the embedding: the token's vector, plus its position's and its voice's
+  auto const embedding = [&] {
+    auto const wte =
+        std::to_array<LayerSpec>({param("wte", shape({V, C}), weight)});
+    auto const wpe =
+        std::to_array<LayerSpec>({param("wpe", shape({T, C}), weight)});
+    auto const wve =
+        std::to_array<LayerSpec>({param("wve", shape({4, C}), weight)});
+    auto const tok = std::to_array<LayerSpec>({
+        op("tok_emb", LayerOp::Gather, {"wte", "tokens"}, shape({B, T, C})),
+    });
+    auto const pos = std::to_array<LayerSpec>({
+        op("pos_emb", LayerOp::Gather, {"wpe", "positions"}, shape({T, C})),
+    });
+    auto const voice = std::to_array<LayerSpec>({
+        op("voice_emb", LayerOp::Gather, {"wve", "voices"}, shape({B, T, C})),
+    });
+
+    if constexpr (positions && voices) {
+      return concat(
+          wte,
+          wpe,
+          wve,
+          tok,
+          pos,
+          voice,
+          std::to_array<LayerSpec>({
+              op("tok_pos",
+                 LayerOp::Add,
+                 {"tok_emb", "pos_emb"},
+                 shape({B, T, C})),
+              op("embed",
+                 LayerOp::Add,
+                 {"tok_pos", "voice_emb"},
+                 shape({B, T, C})),
+          }));
+    } else if constexpr (positions) {
+      return concat(
+          wte,
+          wpe,
+          tok,
+          pos,
+          std::to_array<LayerSpec>({
+              op("embed",
+                 LayerOp::Add,
+                 {"tok_emb", "pos_emb"},
+                 shape({B, T, C})),
+          }));
+    } else if constexpr (voices) {
+      return concat(
+          wte,
+          wve,
+          tok,
+          voice,
+          std::to_array<LayerSpec>({
+              op("embed",
+                 LayerOp::Add,
+                 {"tok_emb", "voice_emb"},
+                 shape({B, T, C})),
+          }));
+    } else {
+      return concat(wte, tok);
+    }
+  }();
+
+  std::string_view const embedded = positions || voices ? "embed" : "tok_emb";
 
   auto const blocks = [&]<size_t... I>(std::index_sequence<I...>) {
     return concat(
-        make_block<block_prefix<Blocks, I>>(
+        make_block<block_prefix<Blocks, I>, features.rope>(
             B,
             T,
             C,
-            I == 0 ? std::string_view{"embed"}
+            I == 0 ? embedded
                    : scoped<
                          block_prefix<Blocks, I == 0 ? 0 : I - 1>,
                          "resid_2">)...);
@@ -530,7 +639,7 @@ constexpr auto make_gpt_spec(uint32_t B, uint32_t T, uint32_t C, uint32_t V) {
       op("loss", LayerOp::CrossEntropy, {"logits", "targets"}, shape({})),
   });
 
-  return concat(head, blocks, tail);
+  return concat(inputs, constants, embedding, blocks, tail);
 }
 
 constexpr auto make_dummy_spec() {
