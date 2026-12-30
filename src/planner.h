@@ -2,16 +2,9 @@
 
 #include <array>
 #include "model.h"
+#include "tensor.h"
 
 namespace harmony {
-
-enum class Region { Wgt, Const, Inp, Actvt, None };
-constexpr inline size_t region_count = static_cast<size_t>(Region::None);
-
-struct Location {
-  Region reg = Region::None;
-  size_t offset; // offset into memory region
-};
 
 template <size_t N>
 struct Plan {

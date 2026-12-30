@@ -59,4 +59,21 @@ void dealloc(Arena const& a, Plan<N> const& plan) {
   }
 }
 
+template <typename T, Layout layout, Location location>
+T* data(Arena const& arena, Tensor<T, layout, location>) {
+  auto* const region =
+      static_cast<std::byte*>(arena.regions[static_cast<size_t>(location.reg)]);
+
+  return reinterpret_cast<T*>(region + location.offset);
+}
+
+template <typename T, Layout layout, Location location>
+T* grad(Arena const& arena, Tensor<T, layout, location>) {
+  auto* const region =
+      static_cast<std::byte*>(arena.grads[static_cast<size_t>(location.reg)]);
+
+  return region == nullptr ? nullptr
+                           : reinterpret_cast<T*>(region + location.offset);
+}
+
 } // namespace harmony
