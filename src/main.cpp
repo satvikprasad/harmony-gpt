@@ -299,6 +299,9 @@ int main(int argc, char** argv) {
   }
 
   std::fclose(csv);
+  if (profiling) {
+    print_profile<model>(stdout);
+  }
   std::printf(
       "\nbest held-out loss %.4f, weights in %s\n"
       "plot the losses with\n"

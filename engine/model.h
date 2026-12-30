@@ -58,6 +58,28 @@ enum class LayerOp {
   CrossEntropy,
 };
 
+constexpr std::string_view op_name(LayerOp op) {
+  constexpr std::string_view names[] = {
+      "input",
+      "param",
+      "const",
+      "gather",
+      "transpose",
+      "matmul",
+      "add",
+      "sub",
+      "mul",
+      "rsqrt",
+      "gelu",
+      "rope",
+      "mean",
+      "softmax",
+      "cross_entropy",
+  };
+
+  return names[static_cast<size_t>(op)];
+}
+
 enum class Fill { None, Zeros, Ones, Scalar, Normal, CausalMask };
 
 struct ShapeSpec {

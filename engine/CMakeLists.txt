@@ -25,4 +25,10 @@ target_include_directories(harmony_engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_features(harmony_engine PUBLIC cxx_std_23)
 target_compile_definitions(harmony_engine PUBLIC ${harmony_backend_definition})
 
+# -DHARMONY_PROFILE=ON times every kernel call; see print_profile.
+option(HARMONY_PROFILE "Time every kernel call" OFF)
+if(HARMONY_PROFILE)
+  target_compile_definitions(harmony_engine PUBLIC HARMONY_PROFILE)
+endif()
+
 add_subdirectory(tests)
