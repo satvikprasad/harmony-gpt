@@ -45,6 +45,19 @@ endif()
 
 add_compile_options(-Wall -Wextra -Wpedantic)
 
+# -DHARMONY_BACKEND=cpu or -DHARMONY_BACKEND=metal
+set(HARMONY_BACKEND cpu CACHE STRING "Backend the ops run on: cpu or metal")
+set_property(CACHE HARMONY_BACKEND PROPERTY STRINGS cpu metal)
+
+if(HARMONY_BACKEND STREQUAL "cpu")
+  add_compile_definitions(HARMONY_BACKEND_CPU)
+elseif(HARMONY_BACKEND STREQUAL "metal")
+  add_compile_definitions(HARMONY_BACKEND_METAL)
+else()
+  message(FATAL_ERROR
+    "HARMONY_BACKEND must be cpu or metal, got '${HARMONY_BACKEND}'")
+endif()
+
 add_library(tensor STATIC src/tensor.cpp)
 target_include_directories(tensor PUBLIC ${PROJECT_SOURCE_DIR}/src)
 
