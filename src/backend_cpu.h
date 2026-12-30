@@ -68,6 +68,61 @@ void binary_backward(Arena const& arena, Out out, A a, B b, Da da, Db db) {
         b_view);
   }
 }
+
+/*
+ * @brief the layout an operand of a batched matrix op is broadcast to: out's
+ * batch axes followed by the operand's own last two axes
+ */
+template <Layout out_layout, Layout in_layout>
+constexpr Layout<out_layout.rank_v> batched_layout() {
+  size_t const R = out_layout.rank_v;
+
+  Layout<R> layout{};
+  for (size_t k = 0; k + 2 < R; ++k) {
+    layout.shape[k] = out_layout.shape[k];
+  }
+  layout.shape[R - 2] = in_layout.shape[in_layout.rank_v - 2];
+  layout.shape[R - 1] = in_layout.shape[in_layout.rank_v - 1];
+
+  return layout;
+}
+
+/*
+ * @brief c += a . b, matrix by matrix, on (batch, row, column) views:
+ * c(batch, i, j) += a(batch, i, p) * b(batch, p, j)
+ */
+template <typename T, Layout c_layout, Layout a_layout, Layout b_layout>
+void gemm(View<T, c_layout> c, View<T, a_layout> a, View<T, b_layout> b) {
+  static_assert(
+      c_layout.rank_v == 3 && a_layout.rank_v == 3 && b_layout.rank_v == 3,
+      "gemm: views must be (batch, row, column)");
+  static_assert(
+      a_layout.shape[0] == c_layout.shape[0] &&
+          b_layout.shape[0] == c_layout.shape[0],
+      "gemm: views must have the same batch count");
+  static_assert(
+      a_layout.shape[2] == b_layout.shape[1] &&
+          c_layout.shape[1] == a_layout.shape[1] &&
+          c_layout.shape[2] == b_layout.shape[2],
+      "gemm: needs c (n, m), a (n, k), b (k, m)");
+
+  size_t const batches = c_layout.shape[0];
+  size_t const n = c_layout.shape[1];
+  size_t const m = c_layout.shape[2];
+  size_t const k = a_layout.shape[2];
+
+  for (size_t batch = 0; batch < batches; ++batch) {
+    for (size_t i = 0; i < n; ++i) {
+      for (size_t p = 0; p < k; ++p) {
+        T const x = a(batch, i, p);
+
+        for (size_t j = 0; j < m; ++j) {
+          c(batch, i, j) += x * b(batch, p, j);
+        }
+      }
+    }
+  }
+}
 } // namespace
 
 // input: filled from outside before the pass, nothing to compute
@@ -207,7 +262,52 @@ struct Kernel<LayerOp::Transpose> {
 template <>
 struct Kernel<LayerOp::MatMul> {
   template <StaticTensor Out, StaticTensor A, StaticTensor B>
-  static void forward(Arena const&, Out, A, B) {}
+  static void check_shapes() {
+    constexpr auto out_layout = Out::layout_v;
+    constexpr auto a_layout = A::layout_v;
+    constexpr auto b_layout = B::layout_v;
+
+    static_assert(
+        std::is_same_v<typename Out::element, typename A::element> &&
+            std::is_same_v<typename Out::element, typename B::element>,
+        "matmul: out, a and b must have the same element type");
+    static_assert(
+        out_layout.rank_v >= 2 && a_layout.rank_v >= 2 && b_layout.rank_v >= 2,
+        "matmul: out, a and b need at least two axes");
+    static_assert(
+        a_layout.rank_v <= out_layout.rank_v &&
+            b_layout.rank_v <= out_layout.rank_v,
+        "matmul: a and b cannot have more axes than out");
+    static_assert(
+        a_layout.shape[a_layout.rank_v - 1] ==
+            b_layout.shape[b_layout.rank_v - 2],
+        "matmul: a's last axis must match b's second-to-last axis");
+    static_assert(
+        out_layout.shape[out_layout.rank_v - 2] ==
+            a_layout.shape[a_layout.rank_v - 2],
+        "matmul: out must have as many rows as a");
+    static_assert(
+        out_layout.shape[out_layout.rank_v - 1] ==
+            b_layout.shape[b_layout.rank_v - 1],
+        "matmul: out must have as many columns as b");
+  }
+
+  template <StaticTensor Out, StaticTensor A, StaticTensor B>
+  static void forward(Arena const& arena, Out out, A a, B b) {
+    using T = typename Out::element;
+
+    check_shapes<Out, A, B>();
+
+    constexpr auto a_batched = batched_layout<Out::layout_v, A::layout_v>();
+    constexpr auto b_batched = batched_layout<Out::layout_v, B::layout_v>();
+
+    auto const out_view = matrices(view(arena, out));
+    auto const a_view = matrices(broadcast_to<a_batched>(view(arena, a)));
+    auto const b_view = matrices(broadcast_to<b_batched>(view(arena, b)));
+
+    for_each_element([](T& r) { r = T{}; }, out_view);
+    gemm(out_view, a_view, b_view);
+  }
 
   template <StaticTensor Out, StaticTensor A, StaticTensor B>
   static void backward(Arena const&, Out, A, B) {}

@@ -1020,6 +1020,45 @@ int main() {
           table_grad[3] == 0.0f && table_grad[4] == 13.0f &&
           table_grad[5] == 16.0f,
       "gather backward sums the gradient of every use of a table row");
+
+  using Lhs = Tensor<
+      float,
+      Layout<3>{{2, 2, 3}, {6, 3, 1}},
+      Location{Region::Actvt, 0}>;
+  using Product = Tensor<
+      float,
+      Layout<3>{{2, 2, 2}, {4, 2, 1}},
+      Location{Region::Actvt, 64}>;
+  using BatchedRhs = Tensor<
+      float,
+      Layout<3>{{2, 3, 2}, {6, 2, 1}},
+      Location{Region::Actvt, 128}>;
+  using Weight =
+      Tensor<float, Layout<2>{{3, 2}, {2, 1}}, Location{Region::Wgt, 0}>;
+
+  alignas(64) float matmul_actvt[64]{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+  float matmul_wgt[6]{1, 0, 0, 1, 1, 1};
+  for (size_t i = 0; i < 12; ++i) {
+    matmul_actvt[32 + i] = i < 6 ? matmul_wgt[i] : 1.0f;
+  }
+  Arena matmul_arena{};
+  matmul_arena.regions[static_cast<size_t>(Region::Actvt)] = matmul_actvt;
+  matmul_arena.regions[static_cast<size_t>(Region::Wgt)] = matmul_wgt;
+  float const* const product = matmul_actvt + 16;
+
+  forward<LayerOp::MatMul>(matmul_arena, Product{}, Lhs{}, Weight{});
+  check(
+      product[0] == 4.0f && product[1] == 5.0f && product[2] == 10.0f &&
+          product[3] == 11.0f && product[4] == 16.0f && product[5] == 17.0f &&
+          product[6] == 22.0f && product[7] == 23.0f,
+      "matmul broadcasts one weight matrix over a batch");
+
+  forward<LayerOp::MatMul>(matmul_arena, Product{}, Lhs{}, BatchedRhs{});
+  check(
+      product[0] == 4.0f && product[1] == 5.0f && product[2] == 10.0f &&
+          product[3] == 11.0f && product[4] == 24.0f && product[5] == 24.0f &&
+          product[6] == 33.0f && product[7] == 33.0f,
+      "matmul multiplies two batched operands matrix by matrix");
 #endif
 
   float square_data[6]{1, 2, 3, 4, 5, 6};
