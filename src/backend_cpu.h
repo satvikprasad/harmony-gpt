@@ -26,6 +26,21 @@ void copy(View<T, dst_layout> dst, View<T, src_layout> src) {
 }
 
 /*
+ * @brief folds f over the innermost axis of one row of a (rows, n) view:
+ * f(...f(f(init, v(row, 0)), v(row, 1))..., v(row, n - 1))
+ */
+template <typename T, Layout layout, typename F>
+T reduce(View<T, layout> v, size_t row, T init, F f) {
+  static_assert(layout.rank_v == 2, "reduce: view must be (rows, n)");
+
+  for (size_t c = 0; c < layout.shape[1]; ++c) {
+    init = f(init, v(row, c));
+  }
+
+  return init;
+}
+
+/*
  * @brief unary elementwise operation: out = f(a)
  */
 template <StaticTensor Out, StaticTensor A, typename F>
@@ -522,10 +537,56 @@ struct Kernel<LayerOp::Gelu> {
 template <>
 struct Kernel<LayerOp::Mean> {
   template <StaticTensor Out, StaticTensor A>
-  static void forward(Arena const&, Out, A) {}
+  static void check_shapes() {
+    constexpr auto out_layout = Out::layout_v;
+    constexpr auto a_layout = A::layout_v;
+
+    static_assert(
+        std::is_same_v<typename Out::element, typename A::element>,
+        "mean: out and a must have the same element type");
+    static_assert(
+        a_layout.rank_v >= 1 && out_layout.rank_v == a_layout.rank_v,
+        "mean: out and a need the same rank, at least one");
+    static_assert(
+        out_layout.shape.back() == 1, "mean: out's last axis must be 1");
+    static_assert(
+        std::ranges::equal(
+            out_layout.shape | std::views::take(out_layout.rank_v - 1),
+            a_layout.shape | std::views::take(a_layout.rank_v - 1)),
+        "mean: out's leading axes must match a's");
+  }
 
   template <StaticTensor Out, StaticTensor A>
-  static void backward(Arena const&, Out, A) {}
+  static void forward(Arena const& arena, Out out, A a) {
+    using T = typename A::element;
+
+    check_shapes<Out, A>();
+
+    auto const out_rows = rows(view(arena, out));
+    auto const a_rows = rows(view(arena, a));
+    T const n = static_cast<T>(a_rows.layout_v.shape[1]);
+
+    for (size_t r = 0; r < a_rows.layout_v.shape[0]; ++r) {
+      out_rows(r, 0) = reduce(a_rows, r, T{}, std::plus<>{}) / n;
+    }
+  }
+
+  // every element of a row contributed 1 / n of its mean
+  template <StaticTensor Out, StaticTensor A>
+  static void backward(Arena const& arena, Out out, A a) {
+    using T = typename A::element;
+
+    check_shapes<Out, A>();
+
+    if constexpr (has_grad(A::location_v.reg)) {
+      T const n = static_cast<T>(A::layout_v.shape.back());
+
+      for_each_element(
+          [n](T& ga, T g) { ga += g / n; },
+          grad_view(arena, a),
+          broadcast_to<A::layout_v>(grad_view(arena, out)));
+    }
+  }
 };
 
 // softmax(a): over the last axis

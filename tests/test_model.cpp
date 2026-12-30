@@ -1187,6 +1187,31 @@ int main() {
       near(unary_grad[0], 0.5f) && near(unary_grad[1], 1.0833155f) &&
           near(unary_grad[2], -0.0833155f) && near(unary_grad[3], 1.0119457f),
       "gelu backward is the cdf plus x times the pdf");
+
+  using Grid23 =
+      Tensor<float, Layout<2>{{2, 3}, {3, 1}}, Location{Region::Actvt, 0}>;
+  using Means =
+      Tensor<float, Layout<2>{{2, 1}, {1, 1}}, Location{Region::Actvt, 64}>;
+
+  alignas(64) float reduce_actvt[32]{1, 2, 3, 4, 5, 9};
+  alignas(64) float reduce_grad[32]{};
+  reduce_grad[16] = 3.0f;
+  reduce_grad[17] = 6.0f;
+  Arena reduce_arena{};
+  reduce_arena.regions[static_cast<size_t>(Region::Actvt)] = reduce_actvt;
+  reduce_arena.grads[static_cast<size_t>(Region::Actvt)] = reduce_grad;
+  float const* const reduced = reduce_actvt + 16;
+
+  forward<LayerOp::Mean>(reduce_arena, Means{}, Grid23{});
+  check(
+      reduced[0] == 2.0f && reduced[1] == 6.0f,
+      "mean averages each row over the last axis");
+
+  backward<LayerOp::Mean>(reduce_arena, Means{}, Grid23{});
+  check(
+      reduce_grad[0] == 1.0f && reduce_grad[2] == 1.0f &&
+          reduce_grad[3] == 2.0f && reduce_grad[5] == 2.0f,
+      "mean backward spreads the gradient evenly over the row");
 #endif
 
   float square_data[6]{1, 2, 3, 4, 5, 6};
