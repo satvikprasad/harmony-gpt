@@ -45,33 +45,16 @@ endif()
 
 add_compile_options(-Wall -Wextra -Wpedantic)
 
-# -DHARMONY_BACKEND=cpu or -DHARMONY_BACKEND=metal
-set(HARMONY_BACKEND cpu CACHE STRING "Backend the ops run on: cpu or metal")
-set_property(CACHE HARMONY_BACKEND PROPERTY STRINGS cpu metal)
-
-if(HARMONY_BACKEND STREQUAL "cpu")
-  add_compile_definitions(HARMONY_BACKEND_CPU)
-elseif(HARMONY_BACKEND STREQUAL "metal")
-  add_compile_definitions(HARMONY_BACKEND_METAL)
-else()
-  message(FATAL_ERROR
-    "HARMONY_BACKEND must be cpu or metal, got '${HARMONY_BACKEND}'")
-endif()
-
-add_library(tensor STATIC src/tensor.cpp)
-target_include_directories(tensor PUBLIC ${PROJECT_SOURCE_DIR}/src)
-
-add_library(model STATIC src/model.cpp)
-target_link_libraries(model PUBLIC tensor)
-
-add_library(memory STATIC src/memory.cpp)
-target_link_libraries(memory PUBLIC model)
-
-add_executable(harmony-gpt src/main.cpp)
-target_link_libraries(harmony-gpt PRIVATE memory)
-
+# The engine's tests register with ctest: ctest --test-dir build
 enable_testing()
-add_subdirectory(tests)
+
+# The training engine, as the library harmony::engine. The backend is chosen
+# there, with -DHARMONY_BACKEND=cpu or -DHARMONY_BACKEND=metal.
+add_subdirectory(engine)
+
+# The trainer: a task and a training loop on top of the engine.
+add_executable(harmony-gpt src/main.cpp)
+target_link_libraries(harmony-gpt PRIVATE harmony::engine)
 
 # Removes unused #includes from every source and header:
 #   cmake --build build --target fix-includes
@@ -79,10 +62,10 @@ add_subdirectory(tests)
 find_program(CLANG_INCLUDE_CLEANER clang-include-cleaner HINTS ${compiler_bin})
 if(CLANG_INCLUDE_CLEANER)
   file(GLOB_RECURSE fix_includes_files CONFIGURE_DEPENDS
+    ${PROJECT_SOURCE_DIR}/engine/*.h
+    ${PROJECT_SOURCE_DIR}/engine/*.cpp
     ${PROJECT_SOURCE_DIR}/src/*.h
-    ${PROJECT_SOURCE_DIR}/src/*.cpp
-    ${PROJECT_SOURCE_DIR}/tests/*.h
-    ${PROJECT_SOURCE_DIR}/tests/*.cpp)
+    ${PROJECT_SOURCE_DIR}/src/*.cpp)
 
   add_custom_target(fix-includes
     COMMAND ${CLANG_INCLUDE_CLEANER}

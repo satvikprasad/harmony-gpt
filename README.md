@@ -6,7 +6,7 @@ be checked before anything runs.
 
 ![The dummy model's graph](docs/model.png)
 
-The graph above is `dummy_spec` in `src/model.h`: a one-block,
+The graph above is `dummy_spec` in `engine/model.h`: a one-block,
 single-head GPT from token ids to a loss. Every kernel in it has a forward and
 a backward implementation on the CPU, and the backward pass is checked against
 finite differences for every parameter.
@@ -84,18 +84,22 @@ training loop and not much of the model's capacity.
 
 ## Layout
 
+The training engine is a CMake project of its own in `engine/`, built as the
+library `harmony::engine`. The trainer in `src/` is a program that links
+against it.
+
 | Path | Contents |
 |---|---|
-| `src/model.h` | model spec, makers, `build_model` |
-| `src/planner.h` | memory planner |
-| `src/tensor.h` | tensor and layout types |
-| `src/memory.h` | memory regions, gradient and optimiser twins, leaf fills |
-| `src/views.h` | views over tensors and layout transforms |
-| `src/backend.h` | kernel interface and backend selection |
-| `src/backend_cpu.h` | CPU kernels |
-| `src/backend_metal.h` | Metal kernel stubs |
-| `src/execute.h` | forward and backward passes over a model |
-| `src/optimizer.h` | AdamW and gradient clipping |
+| `engine/model.h` | model spec, makers, `build_model` |
+| `engine/planner.h` | memory planner |
+| `engine/tensor.h` | tensor and layout types |
+| `engine/memory.h` | memory regions, gradient and optimiser twins, leaf fills |
+| `engine/views.h` | views over tensors and layout transforms |
+| `engine/backend.h` | kernel interface and backend selection |
+| `engine/backend_cpu.h` | CPU kernels |
+| `engine/backend_metal.h` | Metal kernel stubs |
+| `engine/execute.h` | forward and backward passes over a model |
+| `engine/optimizer.h` | AdamW and gradient clipping |
 | `src/main.cpp` | the repeated-motif task and the training loop |
 | `scripts/plot_loss.py` | plots the loss curve |
-| `tests` | compile-time and run-time tests |
+| `engine/tests` | compile-time and run-time tests |
