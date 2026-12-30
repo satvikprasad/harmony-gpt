@@ -731,6 +731,9 @@ static_assert(same_layout(
         Layout<4>{{2, 3, 4, 5}, {60, 20, 5, 1}},
         Layout<2>{{4, 5}, {5, 1}}>()>(),
     Layout<3>{{6, 4, 5}, {0, 5, 1}}));
+static_assert(same_layout(
+    transpose_layout<Layout<3>{{2, 4, 5}, {20, 5, 1}}>(),
+    Layout<3>{{2, 5, 4}, {20, 1, 5}}));
 static_assert(!folds_to_matrices<Layout<1>{{5}, {1}}>());
 static_assert(!folds_to_matrices<Layout<4>{{2, 3, 4, 5}, {0, 20, 5, 1}}>());
 
@@ -1018,6 +1021,14 @@ int main() {
           table_grad[5] == 16.0f,
       "gather backward sums the gradient of every use of a table row");
 #endif
+
+  float square_data[6]{1, 2, 3, 4, 5, 6};
+  auto const flipped =
+      transposed(View<float, Layout<2>{{2, 3}, {3, 1}}>{square_data});
+  check(
+      flipped.layout_v.shape[0] == 3 && flipped(0, 1) == 4.0f &&
+          flipped(2, 0) == 3.0f && flipped(2, 1) == 6.0f,
+      "transposed reads a view with its last two axes swapped");
 
   execute_forward<dummy_model, dummy_plan>(arena);
   check(true, "the forward pass runs every node of the dummy model");

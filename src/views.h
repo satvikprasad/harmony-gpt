@@ -170,6 +170,32 @@ View<T, matrices_layout<layout>()> matrices(View<T, layout> view) {
 }
 
 /*
+ * @brief swaps the last two axes of a layout, so (..., i, j) of the result
+ * is (..., j, i) of the original. Nothing is copied.
+ *
+ * @tparam layout the layout to transpose; needs at least two axes
+ */
+template <Layout layout>
+constexpr Layout<layout.rank_v> transpose_layout() {
+  static_assert(layout.rank_v >= 2, "transpose_layout: needs two axes");
+
+  size_t const R = layout.rank_v;
+
+  auto out = layout;
+  out.shape[R - 2] = layout.shape[R - 1];
+  out.shape[R - 1] = layout.shape[R - 2];
+  out.stride[R - 2] = layout.stride[R - 1];
+  out.stride[R - 1] = layout.stride[R - 2];
+
+  return out;
+}
+
+template <typename T, Layout layout>
+View<T, transpose_layout<layout>()> transposed(View<T, layout> view) {
+  return {view.ptr};
+}
+
+/*
  * @brief compute broadcasted layout when broadcasting B -> A
  *
  * Line up both shapes starting at innermost dimension, and assert that
