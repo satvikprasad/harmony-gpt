@@ -824,6 +824,45 @@ static_assert(same_layout(
         std::array<size_t, 3>{0, 1, 2}>(),
     Layout<3>{{2, 4, 5}, {20, 5, 1}}));
 
+// the order a product c(n, m) += a(n, k) . b(k, m) is walked in, for
+// operands stored as written and for transposed views of each. The space is
+// (batch, i, p, j); the result lists its axes from outermost to innermost.
+template <Layout c, Layout a, Layout b>
+constexpr std::array<size_t, 4> order_of() {
+  using Order = std::array<size_t, 4>;
+  constexpr size_t n = c.shape[0];
+  constexpr size_t m = c.shape[1];
+  constexpr size_t k = a.shape[1];
+
+  return walk_order<
+      permute_layout<
+          broadcast_to_layout<Layout<4>{{k, 1, n, m}, {}}, c>(),
+          Order{1, 2, 0, 3}>(),
+      permute_layout<
+          broadcast_to_layout<Layout<4>{{m, 1, n, k}, {}}, a>(),
+          Order{1, 2, 3, 0}>(),
+      permute_layout<
+          broadcast_to_layout<Layout<4>{{n, 1, k, m}, {}}, b>(),
+          Order{1, 0, 2, 3}>()>();
+}
+
+constexpr Layout<2> stored_6_4{{6, 4}, {4, 1}};
+constexpr Layout<2> stored_4_5{{4, 5}, {5, 1}};
+constexpr Layout<2> stored_6_5{{6, 5}, {5, 1}};
+
+// forward: rows of b into rows of c, a read in order
+static_assert(
+    order_of<stored_6_5, stored_6_4, stored_4_5>() ==
+    std::array<size_t, 4>{0, 1, 2, 3});
+// a's gradient, g . b^T: c (6, 4), g (6, 5), b^T a view of b (4, 5). The
+// summed index is innermost, a dot product of a row of g and a row of b.
+static_assert(
+    order_of<stored_6_4, stored_6_5, transpose_layout<stored_4_5>()>()[3] == 2);
+// b's gradient, a^T . g: c (4, 5), a^T a view of a (6, 4), g (6, 5). Rows of
+// g into rows of c, walking down a and g together.
+static_assert(
+    order_of<stored_4_5, transpose_layout<stored_6_4>(), stored_6_5>() ==
+    std::array<size_t, 4>{0, 2, 1, 3});
 static_assert(!folds_to_matrices<Layout<1>{{5}, {1}}>());
 static_assert(!folds_to_matrices<Layout<4>{{2, 3, 4, 5}, {0, 20, 5, 1}}>());
 
@@ -1627,6 +1666,37 @@ int main(int argc, char** argv) {
           turned_cube(3, 1, 2) == 23.0f && turned_cube(1, 0, 2) == 9.0f &&
           turned_cube(0, 1, 0) == 12.0f,
       "permuted reads a view with its axes in a new order");
+
+  // lines: the last axis of each view, with its own stride
+  float line_data[6]{1, 2, 3, 4, 5, 6};
+  float line_sums[2]{};
+  float scaled_rows[6]{};
+  constexpr Layout<2> two_by_three{{2, 3}, {3, 1}};
+  View<float, two_by_three> const whole{line_data};
+
+  // one total per row: the output stays put along each line
+  for_each_line(
+      [](auto total, auto x, auto y) { add_products(total, x, y); },
+      broadcast_to<two_by_three>(
+          View<float, Layout<2>{{2, 1}, {1, 1}}>{line_sums}),
+      whole,
+      whole);
+  check(
+      line_sums[0] == 14.0f && line_sums[1] == 77.0f,
+      "a line whose output stays put is summed into one element");
+
+  // one scale per row: an input stays put along each line
+  float scales[2]{10, 100};
+  for_each_line(
+      [](auto out, auto scale, auto x) { add_products(out, scale, x); },
+      View<float, two_by_three>{scaled_rows},
+      broadcast_to<two_by_three>(
+          View<float, Layout<2>{{2, 1}, {1, 1}}>{scales}),
+      whole);
+  check(
+      scaled_rows[0] == 10.0f && scaled_rows[2] == 30.0f &&
+          scaled_rows[3] == 400.0f && scaled_rows[5] == 600.0f,
+      "a line whose input stays put scales the other");
 
   float square_data[6]{1, 2, 3, 4, 5, 6};
   auto const flipped =

@@ -143,8 +143,104 @@ constexpr Layout<out_layout.rank_v> batched_layout() {
 }
 
 /*
+ * @brief c += a * b along one line of each. A line's stride says how it
+ * takes part: 1 moves through memory in order, 0 stays on one value.
+ *
+ * If c stays put, the line is a sum into one element. It is kept in separate
+ * lanes, because one running sum must be added in order, which stops the
+ * compiler using vector registers. If a or b stays put, it is a single
+ * number scaling the other.
+ */
+template <typename T, Layout c_line, Layout a_line, Layout b_line>
+void add_products(View<T, c_line> c, View<T, a_line> a, View<T, b_line> b) {
+  constexpr size_t n = c_line.shape[0];
+
+  if constexpr (c_line.stride[0] == 0) {
+    // output stationary, use 16 lanes to make full use of an M4 core
+    constexpr size_t lanes = 16;
+    T sums[lanes]{};
+    size_t z = 0;
+    for (; z + lanes <= n; z += lanes) {
+      for (size_t l = 0; l < lanes; ++l) {
+        sums[l] += a(z + l) * b(z + l);
+      }
+    }
+
+    T sum{};
+    for (T const lane : sums) {
+      sum += lane;
+    }
+    for (; z < n; ++z) {
+      sum += a(z) * b(z);
+    }
+
+    c(0) += sum;
+  } else if constexpr (a_line.stride[0] == 0) {
+    // input stationary
+    T const scale = a(0);
+    for (size_t z = 0; z < n; ++z) {
+      c(z) += scale * b(z);
+    }
+  } else if constexpr (b_line.stride[0] == 0) {
+    T const scale = b(0);
+    for (size_t z = 0; z < n; ++z) {
+      c(z) += a(z) * scale;
+    }
+  } else {
+    // nothing is stationary
+    for (size_t z = 0; z < n; ++z) {
+      c(z) += a(z) * b(z);
+    }
+  }
+}
+
+/*
+ * The order to walk c += a * b in, for three views over one space whose
+ * first axis is the batch. Along the innermost axis a stride of 1 is memory
+ * read in order, 0 is a value that stays in a register, and anything larger
+ * jumps through memory. So the innermost axis is the one with the fewest
+ * strides above 1, and of the other two the outer is the one the views step
+ * furthest along, which reads them in the order they are stored.
+ *
+ * @returns the axes from outermost to innermost, batch first
+ */
+template <Layout c, Layout a, Layout b>
+constexpr std::array<size_t, 4> walk_order() {
+  auto const jumps = [](size_t axis) {
+    return (c.stride[axis] > 1 ? 1 : 0) + (a.stride[axis] > 1 ? 1 : 0) +
+        (b.stride[axis] > 1 ? 1 : 0);
+  };
+  auto const reach = [](size_t axis) {
+    return c.stride[axis] + a.stride[axis] + b.stride[axis];
+  };
+
+  size_t inner = 3;
+  for (size_t axis : {size_t{2}, size_t{1}}) {
+    inner = jumps(axis) < jumps(inner) ? axis : inner;
+  }
+
+  size_t const first = inner == 1 ? 2 : 1;
+  size_t const second = inner == 3 ? 2 : 3;
+  bool const first_outside = reach(first) >= reach(second);
+
+  return {
+      0, first_outside ? first : second, first_outside ? second : first, inner};
+}
+
+/*
  * @brief c += a . b, matrix by matrix, on (batch, row, column) views:
  * c(batch, i, j) += a(batch, i, p) * b(batch, p, j)
+ *
+ * That is one statement at every point of the space (batch, i, p, j). Each
+ * view is broadcast over the space, with a stride of 0 along the index it
+ * lacks, the space's axes are permuted into the order that suits these
+ * strides, and the product is then elementwise: c += a * b.
+ *
+ * The views may be transposed. A product and its two gradients are the same
+ * call, and each is walked along the rows of what it reads.
+ *
+ * A contraction over any named indices is the same three steps with more
+ * axes in the space.
  */
 template <typename T, Layout c_layout, Layout a_layout, Layout b_layout>
 void gemm(View<T, c_layout> c, View<T, a_layout> a, View<T, b_layout> b) {
@@ -161,22 +257,31 @@ void gemm(View<T, c_layout> c, View<T, a_layout> a, View<T, b_layout> b) {
           c_layout.shape[2] == b_layout.shape[2],
       "gemm: needs c (n, m), a (n, k), b (k, m)");
 
-  size_t const batches = c_layout.shape[0];
-  size_t const n = c_layout.shape[1];
-  size_t const m = c_layout.shape[2];
-  size_t const k = a_layout.shape[2];
+  constexpr size_t batches = c_layout.shape[0];
+  constexpr size_t n = c_layout.shape[1];
+  constexpr size_t m = c_layout.shape[2];
+  constexpr size_t k = a_layout.shape[2];
+  using Axes = std::array<size_t, 4>;
 
-  for (size_t batch = 0; batch < batches; ++batch) {
-    for (size_t i = 0; i < n; ++i) {
-      for (size_t p = 0; p < k; ++p) {
-        T const x = a(batch, i, p);
+  // broadcast adds the missing index in front; the permutation puts it in
+  // its place in (batch, i, p, j)
+  auto const c_space = permuted<Axes{1, 2, 0, 3}>(
+      broadcast_to<Layout<4>{{k, batches, n, m}, {}}>(c));
+  auto const a_space = permuted<Axes{1, 2, 3, 0}>(
+      broadcast_to<Layout<4>{{m, batches, n, k}, {}}>(a));
+  auto const b_space = permuted<Axes{1, 0, 2, 3}>(
+      broadcast_to<Layout<4>{{n, batches, k, m}, {}}>(b));
 
-        for (size_t j = 0; j < m; ++j) {
-          c(batch, i, j) += x * b(batch, p, j);
-        }
-      }
-    }
-  }
+  constexpr Axes order =
+      walk_order<c_space.layout_v, a_space.layout_v, b_space.layout_v>();
+
+  for_each_line(
+      [](auto c_line, auto a_line, auto b_line) {
+        add_products(c_line, a_line, b_line);
+      },
+      permuted<order>(c_space),
+      permuted<order>(a_space),
+      permuted<order>(b_space));
 }
 } // namespace
 

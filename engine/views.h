@@ -318,4 +318,51 @@ void for_each_element(F&& f, V first, Vs... rest) {
       [&](auto... i) { f(first(i...), rest(i...)...); });
 }
 
+// the layout of a tensor's last axis alone: one line of it
+template <Layout layout>
+constexpr Layout<1> line_layout() {
+  static_assert(layout.rank_v >= 1, "line_layout: needs an axis");
+
+  return {
+      .shape = {layout.shape[layout.rank_v - 1]},
+      .stride = {layout.stride[layout.rank_v - 1]},
+  };
+}
+
+// every axis but the last
+template <Layout layout>
+constexpr Layout<layout.rank_v - 1> leading_layout() {
+  Layout<layout.rank_v - 1> out{};
+  for (size_t k = 0; k + 1 < layout.rank_v; ++k) {
+    out.shape[k] = layout.shape[k];
+    out.stride[k] = layout.stride[k];
+  }
+
+  return out;
+}
+
+/*
+ * @brief walks several views together one line at a time: calls
+ * f(line of first, line of each of the rest) for every index of the leading
+ * axes, where a line is the view's last axis at that index, as a rank-1
+ * view with that axis's stride.
+ *
+ * The inner loop is left to f, which can see from each line's stride
+ * whether that view moves along it (1), stays put (0) or jumps.
+ */
+template <typename F, typename V, typename... Vs>
+void for_each_line(F&& f, V first, Vs... rest) {
+  static_assert(
+      ((V::layout_v.shape == Vs::layout_v.shape) && ...),
+      "for_each_line: views must have the same shape");
+
+  auto const line = []<typename T, Layout layout>(
+                        View<T, layout> v, auto... i) {
+    return View<T, line_layout<layout>()>{&v(i..., 0)};
+  };
+
+  for_each_index<leading_layout<V::layout_v>()>(
+      [&](auto... i) { f(line(first, i...), line(rest, i...)...); });
+}
+
 } // namespace harmony
