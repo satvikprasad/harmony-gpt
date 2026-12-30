@@ -1224,6 +1224,23 @@ int main() {
           near(reduced[2], 0.6652410f) && near(reduced[3], 0.0900306f) &&
           near(reduced[5], 0.6652410f),
       "softmax normalises each row and survives large inputs");
+
+  for (float& v : reduce_grad) {
+    v = 0.0f;
+  }
+  reduce_grad[16] = 1.0f;
+  reduce_grad[19] = 1.0f;
+  reduce_grad[20] = 1.0f;
+  reduce_grad[21] = 1.0f;
+  backward<LayerOp::Softmax>(reduce_arena, Probs{}, Grid23{});
+  check(
+      near(reduce_grad[0], 0.0819251f) && near(reduce_grad[1], -0.0220331f) &&
+          near(reduce_grad[2], -0.0598920f),
+      "softmax backward couples every element of a row");
+  check(
+      near(reduce_grad[3], 0.0f) && near(reduce_grad[4], 0.0f) &&
+          near(reduce_grad[5], 0.0f),
+      "softmax backward is zero for a gradient that is constant along a row");
 #endif
 
   float square_data[6]{1, 2, 3, 4, 5, 6};

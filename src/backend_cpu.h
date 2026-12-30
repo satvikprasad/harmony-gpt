@@ -630,8 +630,39 @@ struct Kernel<LayerOp::Softmax> {
     }
   }
 
+  // with y the output, a_grad += y * (g - sum over the row of g * y)
   template <StaticTensor Out, StaticTensor A>
-  static void backward(Arena const&, Out, A) {}
+  static void backward(Arena const& arena, Out out_tensor, A a_tensor) {
+    static_assert(
+        std::is_same_v<typename A::element, typename Out::element>,
+        "softmax: out must have a's dtype");
+    static_assert(
+        a_tensor.layout_v.shape == out_tensor.layout_v.shape,
+        "softmax: out must have a's shape");
+
+    using T = typename A::element;
+
+    if constexpr (has_grad(A::location_v.reg)) {
+      auto const out_rows = rows(view(arena, out_tensor));
+      auto const g_rows = rows(grad_view(arena, out_tensor));
+      auto const a_grad_rows = rows(grad_view(arena, a_tensor));
+
+      size_t const outer = out_rows.layout_v.shape[0],
+                   inner = out_rows.layout_v.shape[1];
+
+      for (size_t i = 0; i < outer; ++i) {
+        T dot{};
+
+        for (size_t j = 0; j < inner; ++j) {
+          dot += g_rows(i, j) * out_rows(i, j);
+        }
+
+        for (size_t j = 0; j < inner; ++j) {
+          a_grad_rows(i, j) += out_rows(i, j) * (g_rows(i, j) - dot);
+        }
+      }
+    }
+  }
 };
 
 // cross_entropy(logits, targets): mean loss over every position
