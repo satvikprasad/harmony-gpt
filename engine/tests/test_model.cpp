@@ -1,4 +1,6 @@
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -189,6 +191,7 @@ static_assert(
     deep_model.nodes[index_of(deep_model, "logits")].inputs[0] ==
     index_of(deep_model, "h2.resid_2"));
 static_assert(index_of(dummy_model, "ln_1.gain") == 11);
+
 static_assert(index_of(dummy_model, "loss") == 62);
 static_assert(dummy_model.nodes.size() == dummy_spec.size());
 
@@ -236,6 +239,7 @@ constexpr size_t arity(LayerOp op) {
     case LayerOp::Transpose:
     case LayerOp::Rsqrt:
     case LayerOp::Gelu:
+    case LayerOp::Rope:
     case LayerOp::Mean:
     case LayerOp::Softmax:
       return 1;
@@ -475,6 +479,7 @@ constexpr ShapeSpec infer_shape(Node const& node) {
 
     case LayerOp::Rsqrt:
     case LayerOp::Gelu:
+    case LayerOp::Rope:
     case LayerOp::Softmax:
       return a;
 
@@ -1282,6 +1287,96 @@ int main(int argc, char** argv) {
       near(unary_grad[0], 0.5f) && near(unary_grad[1], 1.0833155f) &&
           near(unary_grad[2], -0.0833155f) && near(unary_grad[3], 1.0119457f),
       "gelu backward is the cdf plus x times the pdf");
+
+  // rope: three positions of width four
+  using Turned = Tensor<
+      float,
+      Layout<3>{{1, 3, 4}, {12, 4, 1}},
+      Location{Region::Actvt, 0}>;
+  using TurnedOut = Tensor<
+      float,
+      Layout<3>{{1, 3, 4}, {12, 4, 1}},
+      Location{Region::Actvt, 64}>;
+
+  alignas(64) float rope_actvt[32]{1, 0, 1, 0, 1, 0, 1, 0, 3, 4, 0.5f, -2};
+  alignas(64) float rope_grad[32]{};
+  Arena rope_arena{};
+  rope_arena.regions[static_cast<size_t>(Region::Actvt)] = rope_actvt;
+  rope_arena.grads[static_cast<size_t>(Region::Actvt)] = rope_grad;
+  float const* const turned = rope_actvt + 16;
+
+  forward<LayerOp::Rope>(rope_arena, TurnedOut{}, Turned{});
+  check(
+      turned[0] == 1.0f && turned[1] == 0.0f && turned[2] == 1.0f &&
+          turned[3] == 0.0f,
+      "rope leaves position zero alone");
+  check(
+      near(turned[4], std::cos(1.0f)) && near(turned[5], std::sin(1.0f)) &&
+          near(turned[6], std::cos(0.01f)) && near(turned[7], std::sin(0.01f)),
+      "rope turns each pair by its position times the pair's frequency");
+  check(
+      near(turned[8] * turned[8] + turned[9] * turned[9], 25.0f) &&
+          near(turned[10] * turned[10] + turned[11] * turned[11], 4.25f),
+      "rope keeps the length of every pair");
+
+  // the dot product of two turned vectors depends only on their distance
+  float const dot_01 = turned[0] * turned[4] + turned[1] * turned[5] +
+      turned[2] * turned[6] + turned[3] * turned[7];
+  for (size_t k = 0; k < 4; ++k) {
+    rope_actvt[8 + k] = rope_actvt[k];
+  }
+  forward<LayerOp::Rope>(rope_arena, TurnedOut{}, Turned{});
+  float const dot_12 = turned[4] * turned[8] + turned[5] * turned[9] +
+      turned[6] * turned[10] + turned[7] * turned[11];
+  check(
+      near(dot_01, dot_12),
+      "rope makes a dot product depend on distance, not on position");
+
+  // backward is the transpose: sum(g * rope(x)) == sum(rope_backward(g) * x)
+  float const rope_x[12]{
+      0.3f,
+      -1.2f,
+      2.0f,
+      0.7f,
+      -0.4f,
+      1.1f,
+      0.9f,
+      -2.2f,
+      1.5f,
+      0.2f,
+      -0.8f,
+      0.6f};
+  float const rope_g[12]{
+      1.0f,
+      0.5f,
+      -0.3f,
+      2.0f,
+      0.1f,
+      -1.4f,
+      0.8f,
+      0.4f,
+      -0.6f,
+      1.2f,
+      0.9f,
+      -0.2f};
+  float through_forward = 0.0f;
+  float through_backward = 0.0f;
+  for (size_t k = 0; k < 12; ++k) {
+    rope_actvt[k] = rope_x[k];
+    rope_grad[k] = 0.0f;
+    rope_grad[16 + k] = rope_g[k];
+  }
+  forward<LayerOp::Rope>(rope_arena, TurnedOut{}, Turned{});
+  backward<LayerOp::Rope>(rope_arena, TurnedOut{}, Turned{});
+  for (size_t k = 0; k < 12; ++k) {
+    through_forward += rope_g[k] * turned[k];
+    through_backward += rope_grad[k] * rope_x[k];
+  }
+  check(
+      near(through_forward, through_backward) && rope_grad[0] == rope_g[0],
+      "rope backward turns the gradient back the other way");
+  backward<LayerOp::Rope>(rope_arena, TurnedOut{}, Turned{});
+  check(near(rope_grad[0], 2.0f * rope_g[0]), "rope backward accumulates");
 
   using Grid23 =
       Tensor<float, Layout<2>{{2, 3}, {3, 1}}, Location{Region::Actvt, 0}>;

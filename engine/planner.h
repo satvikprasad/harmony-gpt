@@ -34,6 +34,7 @@ constexpr Region region_of(LayerOp op) {
     case LayerOp::Mul:
     case LayerOp::Rsqrt:
     case LayerOp::Gelu:
+    case LayerOp::Rope:
     case LayerOp::Mean:
     case LayerOp::Softmax:
     case LayerOp::CrossEntropy:

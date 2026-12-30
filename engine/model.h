@@ -51,6 +51,7 @@ enum class LayerOp {
   Mul,
   Rsqrt,
   Gelu,
+  Rope,
 
   Mean,
   Softmax,
