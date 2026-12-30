@@ -53,6 +53,19 @@ clipping. On an Apple M4 a step takes about 0.8 s, so the default run takes
 about half an hour. The model's size is set by constants at the top of
 `src/main.cpp`, because every shape is fixed at compile time.
 
+## Sample
+
+```sh
+./build/harmony-gpt sample run samples
+afplay samples/0/all.wav
+```
+
+`harmony-gpt sample [run folder] [out folder] [seed] [temperature]` writes
+eight pieces with the weights in the run folder, drawing one token at a time
+from what the model predicts. Each piece gets a folder with `all.wav` and one
+file per voice. It also prints how many tokens broke the format, the roughness
+of the pieces, and how the intervals between voices are spread.
+
 ## Profile
 
 ```sh
