@@ -310,7 +310,32 @@ struct Kernel<LayerOp::MatMul> {
   }
 
   template <StaticTensor Out, StaticTensor A, StaticTensor B>
-  static void backward(Arena const&, Out, A, B) {}
+  static void backward(Arena const& arena, Out out, A a, B b) {
+    check_shapes<Out, A, B>();
+
+    constexpr auto a_batched = batched_layout<Out::layout_v, A::layout_v>();
+    constexpr auto b_batched = batched_layout<Out::layout_v, B::layout_v>();
+
+    auto const g_view = matrices(grad_view(arena, out));
+    auto const a_view = matrices(broadcast_to<a_batched>(view(arena, a)));
+    auto const b_view = matrices(broadcast_to<b_batched>(view(arena, b)));
+
+    // a_grad += g . b^T
+    if constexpr (has_grad(A::location_v.reg)) {
+      gemm(
+          matrices(broadcast_to<a_batched>(grad_view(arena, a))),
+          g_view,
+          transposed(b_view));
+    }
+
+    // b_grad += a^T . g
+    if constexpr (has_grad(B::location_v.reg)) {
+      gemm(
+          matrices(broadcast_to<b_batched>(grad_view(arena, b))),
+          transposed(a_view),
+          g_view);
+    }
+  }
 };
 
 // add(a, b): out = a + b, elementwise

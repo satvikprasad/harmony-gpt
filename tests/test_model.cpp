@@ -1059,6 +1059,46 @@ int main() {
           product[3] == 11.0f && product[4] == 24.0f && product[5] == 24.0f &&
           product[6] == 33.0f && product[7] == 33.0f,
       "matmul multiplies two batched operands matrix by matrix");
+
+  alignas(64) float matmul_actvt_grad[64]{};
+  float matmul_wgt_grad[6]{};
+  matmul_arena.grads[static_cast<size_t>(Region::Actvt)] = matmul_actvt_grad;
+  matmul_arena.grads[static_cast<size_t>(Region::Wgt)] = matmul_wgt_grad;
+  float const* const lhs_grad = matmul_actvt_grad;
+  float const* const rhs_grad = matmul_actvt_grad + 32;
+
+  auto const reset_matmul_grads = [&] {
+    for (float& v : matmul_actvt_grad) {
+      v = 0.0f;
+    }
+    for (float& v : matmul_wgt_grad) {
+      v = 0.0f;
+    }
+    for (size_t i = 0; i < 8; ++i) {
+      matmul_actvt_grad[16 + i] = static_cast<float>(i + 1);
+    }
+  };
+
+  reset_matmul_grads();
+  backward<LayerOp::MatMul>(matmul_arena, Product{}, Lhs{}, Weight{});
+  check(
+      lhs_grad[0] == 1.0f && lhs_grad[1] == 2.0f && lhs_grad[2] == 3.0f &&
+          lhs_grad[3] == 3.0f && lhs_grad[4] == 4.0f && lhs_grad[5] == 7.0f &&
+          lhs_grad[9] == 7.0f && lhs_grad[10] == 8.0f && lhs_grad[11] == 15.0f,
+      "matmul backward gives a the gradient g times b transposed");
+  check(
+      matmul_wgt_grad[0] == 118.0f && matmul_wgt_grad[1] == 140.0f &&
+          matmul_wgt_grad[2] == 134.0f && matmul_wgt_grad[3] == 160.0f &&
+          matmul_wgt_grad[4] == 150.0f && matmul_wgt_grad[5] == 180.0f,
+      "matmul backward sums a broadcast weight's gradient over the batch");
+
+  reset_matmul_grads();
+  backward<LayerOp::MatMul>(matmul_arena, Product{}, Lhs{}, BatchedRhs{});
+  check(
+      rhs_grad[0] == 13.0f && rhs_grad[1] == 18.0f && rhs_grad[10] == 129.0f &&
+          rhs_grad[11] == 150.0f && lhs_grad[6] == 5.0f + 6.0f &&
+          lhs_grad[0] == 1.0f,
+      "matmul backward keeps batched operands' gradients per matrix");
 #endif
 
   float square_data[6]{1, 2, 3, 4, 5, 6};
