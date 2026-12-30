@@ -11,6 +11,7 @@
 #include "model.h"
 #include "planner.h"
 #include "tensor.h"
+#include "views.h"
 
 using namespace harmony;
 
@@ -676,6 +677,16 @@ static_assert(std::is_same_v<
 static_assert(StaticTensor<DummyTensor<index_of("wte")>>);
 static_assert(std::is_empty_v<DummyTensor<index_of("wte")>>);
 
+template <typename V, typename... I>
+concept Indexable = requires(V v, I... i) { v(i...); };
+
+using DummyView = View<float, Layout<2>{{8, 16}, {16, 1}}>;
+static_assert(Indexable<DummyView, int, int>);
+static_assert(Indexable<DummyView, size_t, size_t>);
+static_assert(!Indexable<DummyView, int>);
+static_assert(!Indexable<DummyView, int, int, int>);
+static_assert(!Indexable<DummyView, float, float>);
+
 /* true if build_model rejects these layers by throwing */
 template <size_t N>
 bool rejects(ModelSpec<N> const& layers) {
@@ -778,6 +789,16 @@ int main() {
               arena.regions[static_cast<size_t>(Region::Inp)] &&
           grad(arena, tokens) == nullptr,
       "a tensor in a region without a twin has no gradient");
+
+  auto table = view(arena, wpe);
+  table(0, 0) = 1.0f;
+  table(3, 5) = 2.0f;
+  table(7, 15) = 3.0f;
+  float const* const wpe_data = data(arena, wpe);
+  check(
+      wpe_data[0] == 1.0f && wpe_data[3 * 16 + 5] == 2.0f &&
+          wpe_data[7 * 16 + 15] == 3.0f && table(3, 5) == 2.0f,
+      "a view indexes a tensor through its strides");
 
   execute_forward<dummy_model, dummy_plan>(arena);
   check(true, "the forward pass runs every node of the dummy model");
