@@ -2,12 +2,30 @@
 
 #include <algorithm>
 #include <cmath>
+#include <functional>
 #include <type_traits>
 #include "backend.h"
 #include "tensor.h"
 #include "views.h"
 
 namespace harmony {
+
+namespace {
+/*
+ * @brief binary operation between a and b, broadcasting b to a if required
+ */
+template <StaticTensor Out, StaticTensor A, StaticTensor B, typename F>
+void binary(Arena const& arena, Out out, A a, B b, F f) {
+  static_assert(a.layout_v.shape == out.layout_v.shape);
+
+  auto const out_view = view(arena, out);
+  auto const a_view = view(arena, a);
+  auto const b_view = broadcast_to<A::layout_v>(view(arena, b));
+
+  for_each_element(
+      [&](auto& r, auto x, auto y) { r = f(x, y); }, out_view, a_view, b_view);
+}
+} // namespace
 
 // input: filled from outside before the pass, nothing to compute
 template <>
@@ -77,7 +95,9 @@ struct Kernel<LayerOp::MatMul> {
 template <>
 struct Kernel<LayerOp::Add> {
   template <StaticTensor Out, StaticTensor A, StaticTensor B>
-  static void forward(Arena const&, Out, A, B) {}
+  static void forward(Arena const& arena, Out out, A a, B b) {
+    binary(arena, out, a, b, std::plus<>{});
+  }
 
   template <StaticTensor Out, StaticTensor A, StaticTensor B>
   static void backward(Arena const&, Out, A, B) {}
@@ -88,7 +108,9 @@ struct Kernel<LayerOp::Add> {
 template <>
 struct Kernel<LayerOp::Sub> {
   template <StaticTensor Out, StaticTensor A, StaticTensor B>
-  static void forward(Arena const&, Out, A, B) {}
+  static void forward(Arena const& arena, Out out, A a, B b) {
+    binary(arena, out, a, b, std::minus<>{});
+  }
 
   template <StaticTensor Out, StaticTensor A, StaticTensor B>
   static void backward(Arena const&, Out, A, B) {}
@@ -99,7 +121,9 @@ struct Kernel<LayerOp::Sub> {
 template <>
 struct Kernel<LayerOp::Mul> {
   template <StaticTensor Out, StaticTensor A, StaticTensor B>
-  static void forward(Arena const&, Out, A, B) {}
+  static void forward(Arena const& arena, Out out, A a, B b) {
+    binary(arena, out, a, b, std::multiplies<>{});
+  }
 
   template <StaticTensor Out, StaticTensor A, StaticTensor B>
   static void backward(Arena const&, Out, A, B) {}

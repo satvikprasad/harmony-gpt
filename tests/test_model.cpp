@@ -863,6 +863,47 @@ int main() {
           sum_data[5] == 236.0f,
       "for_each_element walks same-shaped views together");
 
+  // the metal kernels are still stubs, so their values cannot be checked yet
+#if defined(HARMONY_BACKEND_CPU)
+  using Matrix =
+      Tensor<float, Layout<2>{{2, 3}, {3, 1}}, Location{Region::Actvt, 0}>;
+  using Result =
+      Tensor<float, Layout<2>{{2, 3}, {3, 1}}, Location{Region::Actvt, 64}>;
+  using Row = Tensor<float, Layout<1>{{3}, {1}}, Location{Region::Wgt, 0}>;
+  using Scalar = Tensor<float, Layout<0>{}, Location{Region::Const, 0}>;
+
+  alignas(64) float kernel_actvt[32]{1, 2, 3, 4, 5, 6};
+  float kernel_wgt[3]{10, 20, 30};
+  float kernel_const[1]{0.5f};
+  Arena kernel_arena{};
+  kernel_arena.regions[static_cast<size_t>(Region::Actvt)] = kernel_actvt;
+  kernel_arena.regions[static_cast<size_t>(Region::Wgt)] = kernel_wgt;
+  kernel_arena.regions[static_cast<size_t>(Region::Const)] = kernel_const;
+  float const* const result = kernel_actvt + 16;
+
+  forward<LayerOp::Add>(kernel_arena, Result{}, Matrix{}, Row{});
+  check(
+      result[0] == 11.0f && result[1] == 22.0f && result[2] == 33.0f &&
+          result[3] == 14.0f && result[4] == 25.0f && result[5] == 36.0f,
+      "add broadcasts a row over a matrix");
+
+  forward<LayerOp::Sub>(kernel_arena, Result{}, Matrix{}, Row{});
+  check(
+      result[0] == -9.0f && result[2] == -27.0f && result[3] == -6.0f &&
+          result[5] == -24.0f,
+      "sub subtracts the second operand from the first");
+
+  forward<LayerOp::Mul>(kernel_arena, Result{}, Matrix{}, Scalar{});
+  check(
+      result[0] == 0.5f && result[1] == 1.0f && result[5] == 3.0f,
+      "mul broadcasts a scalar");
+
+  forward<LayerOp::Mul>(kernel_arena, Result{}, Matrix{}, Matrix{});
+  check(
+      result[0] == 1.0f && result[2] == 9.0f && result[5] == 36.0f,
+      "mul squares a tensor when both operands are the same");
+#endif
+
   execute_forward<dummy_model, dummy_plan>(arena);
   check(true, "the forward pass runs every node of the dummy model");
 
