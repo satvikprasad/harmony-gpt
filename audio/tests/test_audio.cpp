@@ -4,10 +4,12 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <random>
 #include <string>
 #include <vector>
 
 #include "analysis.h"
+#include "generator.h"
 #include "notes.h"
 #include "roughness.h"
 #include "synth.h"
@@ -357,6 +359,104 @@ int main(int argc, char** argv) {
           near(grid.frequency(480), 65.4064 * 16, 1e-6) &&
           near(grid.frequency(210), twelve.frequency(-3), 1e-6),
       "the fine grid spans four octaves, with ten steps to a semitone");
+
+  // generator
+  GeneratorSettings const style = generator_settings(grid);
+  std::mt19937_64 rng{11};
+  std::vector<Token> const written = generate(rng, style);
+  Piece const made = decode(written, grid.pitch_count);
+  check(
+      written.size() == 1 + 4 + 4 * 16 * 3 && written.front() == bos_token &&
+          made.malformed == 0 && made.steps.size() == 64 &&
+          made.bars == std::vector<uint32_t>{0, 16, 32, 48} &&
+          !made.notes.empty(),
+      "a generated piece is well-formed: four bars of sixteen steps");
+
+  std::mt19937_64 again{11};
+  std::mt19937_64 different{12};
+  check(
+      generate(again, style) == written &&
+          generate(different, style) != written,
+      "the generator repeats for a seed and differs across seeds");
+
+  // statistics over many pieces
+  size_t const pieces = 400;
+  std::array<double, voice_count> total_length{};
+  std::array<size_t, voice_count> notes{};
+  std::array<size_t, 12> interval_bins{};
+  size_t intervals = 0;
+  size_t repeated_bars = 0;
+  size_t later_bars = 0;
+  bool in_range = true;
+  bool all_well_formed = true;
+
+  for (size_t n = 0; n < pieces; ++n) {
+    std::vector<Token> const tokens = generate(rng, style);
+    Piece const p = decode(tokens, grid.pitch_count);
+    all_well_formed =
+        all_well_formed && p.malformed == 0 && p.steps.size() == 64;
+
+    for (NoteEvent const& note : p.notes) {
+      total_length[note.voice] += note.length;
+      ++notes[note.voice];
+      in_range = in_range && note.pitch >= style.voices[note.voice].low &&
+          note.pitch <= style.voices[note.voice].high;
+    }
+
+    for (Step const& step : p.steps) {
+      for (size_t i = 0; i < voice_count; ++i) {
+        for (size_t j = i + 1; j < voice_count; ++j) {
+          if (step[i] != silent && step[j] != silent) {
+            ++interval_bins[static_cast<size_t>(
+                ((step[j] - step[i]) % 120 + 120) % 120 / 10)];
+            ++intervals;
+          }
+        }
+      }
+    }
+
+    // a bar repeats if a voice holds, note for note, what it held a bar before
+    for (size_t v = 0; v < voice_count; ++v) {
+      for (size_t bar = 1; bar < 4; ++bar) {
+        bool same_rhythm = true;
+        for (size_t t = 0; t < 16; ++t) {
+          size_t const here = 1 + (bar + 1) + (bar * 16 + t) * 3 + v;
+          size_t const before = here - 16 * 3 - 1;
+          bool const struck_here = tokens[here] >= first_pitch_token;
+          bool const struck_before = tokens[before] >= first_pitch_token;
+          same_rhythm = same_rhythm && struck_here == struck_before &&
+              (struck_here || tokens[here] == tokens[before]);
+        }
+        repeated_bars += same_rhythm ? 1 : 0;
+        ++later_bars;
+      }
+    }
+  }
+
+  check(
+      all_well_formed && in_range,
+      "every generated piece decodes cleanly and keeps each voice in its range");
+
+  double const bass_length = total_length[0] / static_cast<double>(notes[0]);
+  double const top_length = total_length[2] / static_cast<double>(notes[2]);
+  check(
+      bass_length > 2.0 * top_length,
+      "the bass moves in longer notes than the top voice");
+
+  double const repeat_share =
+      static_cast<double>(repeated_bars) / static_cast<double>(later_bars);
+  check(
+      repeat_share > 0.15 && repeat_share < 0.6,
+      "bars often repeat the rhythm of the bar before, but not always");
+
+  size_t const fewest =
+      *std::min_element(interval_bins.begin(), interval_bins.end());
+  size_t const most =
+      *std::max_element(interval_bins.begin(), interval_bins.end());
+  check(
+      intervals > 50'000 &&
+          static_cast<double>(most) < 1.15 * static_cast<double>(fewest),
+      "no interval between voices is favoured: the data carries no harmony");
 
   // wav writer
   std::vector<float> const five{0.0f, 1.0f, -1.0f, 0.5f, 2.0f};
