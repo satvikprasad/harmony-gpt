@@ -9,6 +9,7 @@
 #include "model.h"
 #include "planner.h"
 #include "tensor.h"
+#include "views.h"
 
 namespace harmony {
 
@@ -49,6 +50,16 @@ using ElementAt = typename ElementOf<model.nodes[I].spec.dtype>::type;
 template <auto const& model, auto const& plan, size_t I>
 using TensorAt =
     Tensor<ElementAt<model, I>, layout_of<model, I>, plan.locations[I]>;
+
+template <auto const& model, auto const& plan, size_t I>
+auto view_at(Arena const& arena) {
+  return view(arena, TensorAt<model, plan, I>{});
+}
+
+template <auto const& model, auto const& plan, size_t I>
+auto grad_view_at(Arena const& arena) {
+  return grad_view(arena, TensorAt<model, plan, I>{});
+}
 
 template <auto const& model, auto const& plan, size_t I, size_t... K>
 void forward_node(Arena const& arena, std::index_sequence<K...>) {

@@ -10,6 +10,7 @@
 #include "execute.h"
 #include "memory.h"
 #include "model.h"
+#include "optimizer.h"
 #include "planner.h"
 #include "tensor.h"
 #include "views.h"
@@ -1479,6 +1480,46 @@ int main() {
   check(
       gradients_agree && params_checked == 16 && largest_gradient > 1e-2f,
       "the backward pass matches finite differences for every parameter");
+#endif
+
+  // optimiser: one step moves a parameter against its gradient
+  constexpr size_t wte_i = index_of(dummy_model, "wte");
+  auto const wte_view = view_at<dummy_model, dummy_plan, wte_i>(arena);
+  auto const wte_grad = grad_view_at<dummy_model, dummy_plan, wte_i>(arena);
+  wte_view(3, 5) = 2.0f;
+  wte_grad(3, 5) = 4.0f;
+  float const eps_before = *leaf("ln_eps");
+  sgd_step<dummy_model, dummy_plan>(arena, 0.25f);
+  check(
+      wte_view(3, 5) == 1.0f && *leaf("ln_eps") == eps_before,
+      "sgd_step subtracts lr times the gradient from parameters only");
+
+  zero_grads(arena, dummy_plan);
+  wte_grad(0, 0) = 3.0f;
+  wte_grad(0, 1) = 4.0f;
+  float const norm_before = clip_grads<dummy_model, dummy_plan>(arena, 10.0f);
+  bool const untouched = wte_grad(0, 0) == 3.0f && wte_grad(0, 1) == 4.0f;
+  float const norm_again = clip_grads<dummy_model, dummy_plan>(arena, 1.0f);
+  check(
+      norm_before == 5.0f && untouched && norm_again == 5.0f &&
+          wte_grad(0, 0) > 0.599f && wte_grad(0, 0) < 0.601f &&
+          wte_grad(0, 1) > 0.799f && wte_grad(0, 1) < 0.801f,
+      "clip_grads shortens a long gradient and leaves a short one alone");
+
+#if defined(HARMONY_BACKEND_CPU)
+  // twenty steps on one fixed batch should lower its loss
+  fill_dummy(arena);
+  float const loss_before = loss_now();
+  for (int step = 0; step < 20; ++step) {
+    execute_forward<dummy_model, dummy_plan>(arena);
+    zero_grads(arena, dummy_plan);
+    execute_backward<dummy_model, dummy_plan>(arena);
+    clip_grads<dummy_model, dummy_plan>(arena, 1.0f);
+    sgd_step<dummy_model, dummy_plan>(arena, 0.5f);
+  }
+  check(
+      loss_now() < loss_before - 0.5f,
+      "gradient descent lowers the loss on a fixed batch");
 #endif
 
   dealloc(arena, dummy_plan);
