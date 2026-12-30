@@ -6,8 +6,12 @@
 
     uv run scripts/plot_loss.py loss.csv --perfect 0.758 --guess 3.466
 
-The csv has a header and one "step,loss" row per training step. The picture
-is saved next to the csv unless --out says otherwise.
+Several csvs are drawn on the same axes, to compare runs:
+
+    uv run scripts/plot_loss.py sgd.csv adamw.csv --labels sgd adamw
+
+Each csv has a header and one "step,loss" row per training step. The picture
+is saved next to the first csv unless --out says otherwise.
 """
 
 import argparse
@@ -29,22 +33,33 @@ def read_losses(path):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("csv", type=Path, nargs="?", default=Path("loss.csv"))
+    parser.add_argument("csv", type=Path, nargs="*", default=[Path("loss.csv")])
+    parser.add_argument("--labels", nargs="*", help="one name per csv")
+    parser.add_argument("--logx", action="store_true", help="log step axis")
     parser.add_argument("--out", type=Path, help="picture to write")
     parser.add_argument("--perfect", type=float, help="loss of a perfect model")
     parser.add_argument("--guess", type=float, help="loss of a uniform guess")
     args = parser.parse_args()
 
-    steps, losses = read_losses(args.csv)
-    out = args.out or args.csv.with_suffix(".png")
+    out = args.out or args.csv[0].with_suffix(".png")
+    labels = args.labels or (
+        ["loss"] if len(args.csv) == 1 else [path.stem for path in args.csv]
+    )
+    if len(labels) != len(args.csv):
+        parser.error("--labels needs one name per csv")
 
-    plt.plot(steps, losses, label="loss")
+    for path, label in zip(args.csv, labels):
+        steps, losses = read_losses(path)
+        plt.plot(steps, losses, label=label)
+
     if args.guess is not None:
-        plt.axhline(args.guess, linestyle="--", color="C1", label="guessing")
+        plt.axhline(args.guess, linestyle="--", color="gray", label="guessing")
     if args.perfect is not None:
         plt.axhline(
-            args.perfect, linestyle="--", color="C2", label="perfect model"
+            args.perfect, linestyle=":", color="gray", label="perfect model"
         )
+    if args.logx:
+        plt.xscale("log")
 
     plt.title("Training loss per step")
     plt.xlabel("step")
