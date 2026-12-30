@@ -36,6 +36,21 @@ View<T, layout> grad_view(Arena const& arena, Tensor<T, layout, location> t) {
   return {grad(arena, t)};
 }
 
+// the optimizer's two running means; only valid for a tensor of weights
+template <typename T, Layout layout, Location location>
+View<T, layout> momentum_view(
+    Arena const& arena,
+    Tensor<T, layout, location> t) {
+  return {momentum(arena, t)};
+}
+
+template <typename T, Layout layout, Location location>
+View<T, layout> grad_scale_view(
+    Arena const& arena,
+    Tensor<T, layout, location> t) {
+  return {grad_scale(arena, t)};
+}
+
 /*
  * @brief Whether rows_layout can describe a layout: it needs at least one
  * axis, and each outer axis must step by a whole sweep of the next one.

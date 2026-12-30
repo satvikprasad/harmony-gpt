@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <initializer_list>
 #include <limits>
 #include <random>
 
@@ -16,10 +17,16 @@ namespace harmony {
 struct Arena {
   std::array<void*, region_count> regions{};
   std::array<void*, region_count> grads{};
+  std::array<void*, region_count> momentum{}; // running mean of gradients
+  std::array<void*, region_count> grad_scale{}; // of squared gradients
 };
 
 constexpr bool has_grad(Region reg) {
   return reg == Region::Wgt || reg == Region::Actvt;
+}
+
+constexpr bool has_moments(Region reg) {
+  return reg == Region::Wgt;
 }
 
 void* map_region(size_t bytes);
@@ -48,6 +55,16 @@ Arena alloc(Plan<N> const& plan) {
     if (a.grads[i] == nullptr) {
       throw "failed to allocate gradient region.";
     }
+
+    if (!has_moments(static_cast<Region>(i))) {
+      continue;
+    }
+
+    a.momentum[i] = map_region(plan.region_sz[i]);
+    a.grad_scale[i] = map_region(plan.region_sz[i]);
+    if (a.momentum[i] == nullptr || a.grad_scale[i] == nullptr) {
+      throw "failed to allocate optimizer regions.";
+    }
   }
 
   return a;
@@ -58,8 +75,10 @@ void dealloc(Arena const& a, Plan<N> const& plan) {
   for (size_t i = 0; i < region_count; ++i) {
     unmap_region(a.regions[i], plan.region_sz[i]);
 
-    if (a.grads[i] != nullptr) {
-      unmap_region(a.grads[i], plan.region_sz[i]);
+    for (void* twin : {a.grads[i], a.momentum[i], a.grad_scale[i]}) {
+      if (twin != nullptr) {
+        unmap_region(twin, plan.region_sz[i]);
+      }
     }
   }
 }
@@ -155,6 +174,24 @@ template <typename T, Layout layout, Location location>
 T* grad(Arena const& arena, Tensor<T, layout, location>) {
   auto* const region =
       static_cast<std::byte*>(arena.grads[static_cast<size_t>(location.reg)]);
+
+  return region == nullptr ? nullptr
+                           : reinterpret_cast<T*>(region + location.offset);
+}
+
+template <typename T, Layout layout, Location location>
+T* momentum(Arena const& arena, Tensor<T, layout, location>) {
+  auto* const region = static_cast<std::byte*>(
+      arena.momentum[static_cast<size_t>(location.reg)]);
+
+  return region == nullptr ? nullptr
+                           : reinterpret_cast<T*>(region + location.offset);
+}
+
+template <typename T, Layout layout, Location location>
+T* grad_scale(Arena const& arena, Tensor<T, layout, location>) {
+  auto* const region = static_cast<std::byte*>(
+      arena.grad_scale[static_cast<size_t>(location.reg)]);
 
   return region == nullptr ? nullptr
                            : reinterpret_cast<T*>(region + location.offset);

@@ -61,6 +61,16 @@ auto grad_view_at(Arena const& arena) {
   return grad_view(arena, TensorAt<model, plan, I>{});
 }
 
+template <auto const& model, auto const& plan, size_t I>
+auto momentum_view_at(Arena const& arena) {
+  return momentum_view(arena, TensorAt<model, plan, I>{});
+}
+
+template <auto const& model, auto const& plan, size_t I>
+auto grad_scale_view_at(Arena const& arena) {
+  return grad_scale_view(arena, TensorAt<model, plan, I>{});
+}
+
 template <auto const& model, auto const& plan, size_t I, size_t... K>
 void forward_node(Arena const& arena, std::index_sequence<K...>) {
   forward<model.nodes[I].spec.op>(

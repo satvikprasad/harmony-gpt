@@ -873,6 +873,17 @@ int main() {
   check(mapped, "every region is mapped on a page boundary");
   check(twins, "only weights and activations get a gradient twin");
 
+  bool moments = true;
+  for (size_t i = 0; i < region_count; ++i) {
+    bool const expected = has_moments(static_cast<Region>(i));
+    moments = moments && (arena.momentum[i] != nullptr) == expected &&
+        (arena.grad_scale[i] != nullptr) == expected;
+  }
+  check(
+      moments && arena.momentum[0] != arena.grad_scale[0] &&
+          arena.momentum[0] != arena.grads[0],
+      "only weights get momentum and gradient-scale twins");
+
   size_t const wgt = static_cast<size_t>(Region::Wgt);
   float* const weights = static_cast<float*>(arena.regions[wgt]);
   float* const weight_grads = static_cast<float*>(arena.grads[wgt]);
