@@ -336,6 +336,28 @@ int main(int argc, char** argv) {
       worst_on_twelve < 0.1,
       "twelve steps per octave miss smooth intervals of the stretched timbre");
 
+  double worst_on_fine = 1.0;
+  size_t dips_checked = 0;
+  for (double const alpha : {0.9, 1.0, 1.05, 1.1, 1.15, 1.2}) {
+    Timbre const timbre = make_timbre(alpha, 0.88);
+    for (Dip const& dip :
+         consonant_intervals(dissonance_curve(timbre, c4, 1'600))) {
+      worst_on_fine = std::min(
+          worst_on_fine, kept_on_grid(timbre, c4, dip, fine_steps_per_octave));
+      ++dips_checked;
+    }
+  }
+  check(
+      worst_on_fine >= 0.7 && dips_checked >= 30,
+      "the fine grid keeps at least 70% of every smooth interval of six timbres");
+
+  Tuning const grid = fine_grid();
+  check(
+      grid.pitch_count == 481 && near(grid.frequency(0), 65.4064) &&
+          near(grid.frequency(480), 65.4064 * 16, 1e-6) &&
+          near(grid.frequency(210), twelve.frequency(-3), 1e-6),
+      "the fine grid spans four octaves, with ten steps to a semitone");
+
   // wav writer
   std::vector<float> const five{0.0f, 1.0f, -1.0f, 0.5f, 2.0f};
   std::vector<uint8_t> const wav = wav_bytes(five, 44'100);

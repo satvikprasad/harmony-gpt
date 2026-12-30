@@ -61,4 +61,20 @@ equal_steps(double base, int32_t per_octave, int32_t pitch_count) {
   };
 }
 
+/*
+ * The grid the experiments use: 120 equal steps per octave, 10 cents each.
+ *
+ * A timbre's smooth intervals are only 20 to 30 cents wide, so a coarser
+ * grid misses some of them for some timbres, and the ordinary 12 steps suit
+ * the harmonic timbre alone. At 120 steps every smooth interval of every
+ * timbre from alpha 0.9 to 1.2 keeps at least 70% of its depth, and no timbre
+ * is favoured. Ten steps make an ordinary semitone.
+ */
+inline constexpr int32_t fine_steps_per_octave = 120;
+
+inline Tuning fine_grid(double base = 65.4064, int32_t octaves = 4) {
+  return equal_steps(
+      base, fine_steps_per_octave, fine_steps_per_octave * octaves + 1);
+}
+
 } // namespace harmony::audio
