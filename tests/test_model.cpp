@@ -167,6 +167,8 @@ static_assert(
 constexpr auto dummy_model = build_model(dummy_spec);
 
 static_assert(dummy_spec.size() == 63);
+static_assert(index_of(dummy_model, "tokens") == 0);
+static_assert(index_of(dummy_model, "loss") == 62);
 static_assert(dummy_model.nodes.size() == dummy_spec.size());
 
 constexpr size_t index_of(std::string_view name) {

@@ -210,15 +210,32 @@ constexpr LayerSpec op(
 
 } // namespace make
 
+template <size_t N>
+constexpr size_t index_of(Model<N> const& model, std::string_view name) {
+  for (size_t i = 0; i < N; ++i) {
+    if (model.nodes[i].spec.name == name) {
+      return i;
+    }
+  }
+
+  throw "no layer has that name.";
+}
+
 namespace {
-constexpr auto make_dummy_spec() {
+constexpr float inv_sqrt(float x) {
+  float root = x;
+  for (int i = 0; i < 40; ++i) {
+    root = 0.5f * (root + x / root);
+  }
+
+  return 1.0f / root;
+}
+
+// one block, one attention head
+constexpr auto make_gpt_spec(uint32_t B, uint32_t T, uint32_t C, uint32_t V) {
   using namespace make;
 
-  constexpr uint32_t B = 2; // batch
-  constexpr uint32_t T = 8; // sequence length
-  constexpr uint32_t C = 16; // model width
-  constexpr uint32_t H = 4 * C; // feed-forward width
-  constexpr uint32_t V = 32; // vocabulary size
+  uint32_t const H = 4 * C; // feed-forward width
 
   constexpr FillSpec weight = normal(0.02f);
 
@@ -228,7 +245,8 @@ constexpr auto make_dummy_spec() {
       input("positions", DType::I32, shape({T})),
 
       constant("ln_eps", shape({}), scalar(1e-5f)),
-      constant("attn_scale", shape({}), scalar(0.25f)),
+      constant(
+          "attn_scale", shape({}), scalar(inv_sqrt(static_cast<float>(C)))),
       constant("causal_mask", shape({T, T}), causal_mask()),
 
       param("wte", shape({V, C}), weight),
@@ -347,6 +365,15 @@ constexpr auto make_dummy_spec() {
       op("logits", LayerOp::MatMul, {"resid_2", "w_head"}, shape({B, T, V})),
       op("loss", LayerOp::CrossEntropy, {"logits", "targets"}, shape({})),
   });
+}
+
+constexpr auto make_dummy_spec() {
+  constexpr uint32_t B = 2; // batch
+  constexpr uint32_t T = 8; // sequence length
+  constexpr uint32_t C = 16; // model width
+  constexpr uint32_t V = 32; // vocabulary size
+
+  return make_gpt_spec(B, T, C, V);
 }
 
 constexpr auto dummy_spec = make_dummy_spec();
