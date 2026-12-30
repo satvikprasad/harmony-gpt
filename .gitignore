@@ -4,3 +4,5 @@ build/
 /loss.png
 /*.wav
 /data/
+/generated*/
+/chorale*/

@@ -55,9 +55,17 @@ add_subdirectory(engine)
 # The audio engine, as the library harmony::audio.
 add_subdirectory(audio)
 
-# The trainer: a task and a training loop on top of the engine.
+# The trainer: pretrains the model on music from the audio engine.
 add_executable(harmony-gpt src/main.cpp)
 target_link_libraries(harmony-gpt PRIVATE harmony::engine harmony::audio)
+
+# A toy task that checks the engine end to end, and a program for hearing
+# what the audio engine produces.
+add_executable(motifs examples/motifs.cpp)
+target_link_libraries(motifs PRIVATE harmony::engine)
+
+add_executable(listen examples/listen.cpp)
+target_link_libraries(listen PRIVATE harmony::audio)
 
 # Removes unused #includes from every source and header:
 #   cmake --build build --target fix-includes
@@ -70,7 +78,8 @@ if(CLANG_INCLUDE_CLEANER)
     ${PROJECT_SOURCE_DIR}/audio/*.h
     ${PROJECT_SOURCE_DIR}/audio/*.cpp
     ${PROJECT_SOURCE_DIR}/src/*.h
-    ${PROJECT_SOURCE_DIR}/src/*.cpp)
+    ${PROJECT_SOURCE_DIR}/src/*.cpp
+    ${PROJECT_SOURCE_DIR}/examples/*.cpp)
 
   add_custom_target(fix-includes
     COMMAND ${CLANG_INCLUDE_CLEANER}
