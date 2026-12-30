@@ -49,6 +49,9 @@ add_subdirectory(src/arena)
 add_subdirectory(src/tensor)
 add_subdirectory(src/model)
 
+add_executable(harmony-gpt src/main.cpp)
+target_link_libraries(harmony-gpt PRIVATE model)
+
 enable_testing()
 add_subdirectory(tests)
 

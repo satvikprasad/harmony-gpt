@@ -566,22 +566,22 @@ static_assert(index_of("loss") == dummy_spec.size() - 1);
 
 constexpr auto dummy_plan = plan(dummy_model);
 
-static_assert(dummy_plan.size() == dummy_spec.size());
+static_assert(dummy_plan.locations.size() == dummy_spec.size());
 
 constexpr Location const& location_of(std::string_view name) {
-  return dummy_plan[index_of(name)];
+  return dummy_plan.locations[index_of(name)];
 }
 
 constexpr bool dummy_plan_is_sound() {
-  for (size_t i = 0; i < dummy_plan.size(); ++i) {
-    Location const& loc = dummy_plan[i];
+  for (size_t i = 0; i < dummy_plan.locations.size(); ++i) {
+    Location const& loc = dummy_plan.locations[i];
     if (loc.reg != region_of(dummy_model.nodes[i].spec.op) ||
         loc.reg == Region::None || loc.offset % tensor_align != 0) {
       return false;
     }
 
     for (size_t j = 0; j < i; ++j) {
-      Location const& other = dummy_plan[j];
+      Location const& other = dummy_plan.locations[j];
       size_t const other_end =
           other.offset + tensor_size(dummy_model.nodes[j].spec);
       if (other.reg == loc.reg && other_end > loc.offset) {
@@ -615,6 +615,34 @@ static_assert(location_of("tok_emb").offset == 0);
 static_assert(location_of("pos_emb").offset == 1024);
 static_assert(location_of("embed").offset == 1536);
 static_assert(location_of("loss").reg == Region::Actvt);
+
+static_assert(region_count == 4);
+static_assert(dummy_plan.region_sz.size() == region_count);
+
+constexpr size_t region_size(Region reg) {
+  return dummy_plan.region_sz[static_cast<size_t>(reg)];
+}
+
+constexpr bool dummy_region_sizes_are_right() {
+  std::array<size_t, region_count> end{};
+
+  for (size_t i = 0; i < dummy_plan.locations.size(); ++i) {
+    Location const& loc = dummy_plan.locations[i];
+    size_t const r = static_cast<size_t>(loc.reg);
+    size_t const tensor_end =
+        loc.offset + tensor_size(dummy_model.nodes[i].spec);
+
+    end[r] = tensor_end > end[r] ? tensor_end : end[r];
+  }
+
+  return end == dummy_plan.region_sz;
+}
+static_assert(dummy_region_sizes_are_right());
+
+static_assert(region_size(Region::Wgt) == 17536);
+static_assert(region_size(Region::Const) == 384);
+static_assert(region_size(Region::Inp) == 160);
+static_assert(region_size(Region::Actvt) == 40964);
 
 /* true if build_model rejects these layers by throwing */
 template <size_t N>

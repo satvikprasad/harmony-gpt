@@ -4,6 +4,7 @@
 #include "model/model.h"
 
 enum class Region { Wgt, Const, Inp, Actvt, None };
+constexpr inline size_t region_count = static_cast<size_t>(Region::None);
 
 struct Location {
   Region reg = Region::None;
@@ -11,7 +12,10 @@ struct Location {
 };
 
 template <size_t N>
-using Plan = std::array<Location, N>;
+struct Plan {
+  std::array<Location, N> locations{};
+  std::array<size_t, region_count> region_sz{};
+};
 
 inline constexpr size_t tensor_align = 64;
 
@@ -76,8 +80,12 @@ constexpr Plan<N> plan(Model<N> const& model) {
     size_t& used = used_in(reg);
 
     size_t const offset = align_up(used, tensor_align);
-    p[i] = {reg, offset};
+    p.locations[i] = {reg, offset};
     used = offset + tensor_size(spec);
+  }
+
+  for (size_t i = 0; i < region_count; ++i) {
+    p.region_sz[i] = used_in(static_cast<Region>(i));
   }
 
   return p;
