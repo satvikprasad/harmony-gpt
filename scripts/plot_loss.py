@@ -10,7 +10,8 @@ Several csvs are drawn on the same axes, to compare runs:
 
     uv run scripts/plot_loss.py sgd.csv adamw.csv --labels sgd adamw
 
-Each csv has a header and one "step,loss" row per training step. The picture
+Each csv has a header and one "step,loss" row per training step. A
+held_out_loss column, filled on some rows, is drawn as a second line. The picture
 is saved next to the first csv unless --out says otherwise.
 """
 
@@ -29,6 +30,14 @@ def read_losses(path):
         rows = list(csv.DictReader(f))
 
     return [int(r["step"]) for r in rows], [float(r["loss"]) for r in rows]
+
+
+def read_held_out(path):
+    """The steps and values of the held_out_loss column, where it is filled."""
+    with open(path, newline="") as f:
+        rows = [r for r in csv.DictReader(f) if r.get("held_out_loss")]
+
+    return [int(r["step"]) for r in rows], [float(r["held_out_loss"]) for r in rows]
 
 
 def main():
@@ -51,6 +60,10 @@ def main():
     for path, label in zip(args.csv, labels):
         steps, losses = read_losses(path)
         plt.plot(steps, losses, label=label)
+
+        held_steps, held_out = read_held_out(path)
+        if held_out:
+            plt.plot(held_steps, held_out, marker="o", label=f"{label}, held out")
 
     if args.guess is not None:
         plt.axhline(args.guess, linestyle="--", color="gray", label="guessing")

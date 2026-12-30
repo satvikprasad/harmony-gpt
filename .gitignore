@@ -3,6 +3,8 @@ build/
 /loss.csv
 /loss.png
 /*.wav
-/data/
 /generated*/
+/data/
 /chorale*/
+/run*/
+/docs/steps.md
