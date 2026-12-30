@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <concepts>
 #include <cstddef>
 
@@ -98,6 +99,46 @@ constexpr Layout<2> rows_layout() {
 template <typename T, Layout layout>
 View<T, rows_layout<layout>()> rows(View<T, layout> view) {
   return {view.ptr};
+}
+
+/*
+ * @brief compute broadcasted layout when broadcasting B -> A
+ *
+ * Line up both shapes starting at innermost dimension, and assert that
+ * at least one dim is 1, or both dims are equal
+ */
+template <Layout a_layout, Layout b_layout>
+constexpr Layout<a_layout.rank_v> broadcast_to_layout() {
+  if (b_layout.rank_v > a_layout.rank_v)
+    throw "cannot broadcast to a layout of lower rank.";
+
+  const size_t out_rank = a_layout.rank_v;
+
+  std::array<size_t, out_rank> out_shape{};
+  std::array<size_t, out_rank> out_stride{};
+
+  for (size_t b_dim = 0; b_dim < b_layout.rank_v; ++b_dim) {
+    size_t const a_dim = a_layout.rank_v - b_layout.rank_v + b_dim;
+
+    size_t const a = a_layout.shape[a_dim], b = b_layout.shape[b_dim];
+    if (b != 1 && a != b)
+      throw "broadcast dims must be equal, or 1 in the layout being broadcast.";
+
+    out_shape[a_dim] = a_layout.shape[a_dim];
+    out_stride[a_dim] = b == 1 && a > b ? 0 : b_layout.stride[b_dim];
+  }
+
+  for (size_t rem = 0; rem < out_rank - b_layout.rank_v; ++rem) {
+    out_shape[rem] = a_layout.shape[rem], out_stride[rem] = 0;
+  }
+
+  return {.shape = out_shape, .stride = out_stride};
+}
+
+template <Layout a_layout, typename T, Layout b_layout>
+View<T, broadcast_to_layout<a_layout, b_layout>()> broadcast_to(
+    View<T, b_layout> b) {
+  return {b.ptr};
 }
 
 /*

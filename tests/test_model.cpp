@@ -836,6 +836,18 @@ int main() {
           grid_data[5] == 3.0f,
       "for_each_index hands a view one index per axis");
 
+  float bias_data[3]{10, 20, 30};
+  float column_data[2]{100, 200};
+  auto const bias =
+      broadcast_to<grid_layout>(View<float, Layout<1>{{3}, {1}}>{bias_data});
+  auto const column = broadcast_to<grid_layout>(
+      View<float, Layout<2>{{2, 1}, {1, 1}}>{column_data});
+  check(
+      bias.layout_v.shape == grid_layout.shape && bias(0, 1) == 20.0f &&
+          bias(1, 1) == 20.0f && bias(1, 2) == 30.0f &&
+          column(0, 2) == 100.0f && column(1, 0) == 200.0f,
+      "broadcast_to reads a smaller view through the target's indices");
+
   execute_forward<dummy_model, dummy_plan>(arena);
   check(true, "the forward pass runs every node of the dummy model");
 
