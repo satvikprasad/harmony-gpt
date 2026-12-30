@@ -3,8 +3,11 @@
 #include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <concepts>
 #include <cstdint>
 #include <functional>
+#include <limits>
+#include <numbers>
 #include <ranges>
 #include <type_traits>
 #include "backend.h"
@@ -20,6 +23,35 @@ namespace {
 template <typename T, Layout dst_layout, Layout src_layout>
 void copy(View<T, dst_layout> dst, View<T, src_layout> src) {
   for_each_element([](T& r, T x) { r = x; }, dst, src);
+}
+
+/*
+ * @brief unary elementwise operation: out = f(a)
+ */
+template <StaticTensor Out, StaticTensor A, typename F>
+void unary(Arena const& arena, Out out, A a, F f) {
+  static_assert(
+      std::is_same_v<typename Out::element, typename A::element>,
+      "unary: out and a must have the same element type");
+
+  for_each_element(
+      [&](auto& r, auto x) { r = f(x); }, view(arena, out), view(arena, a));
+}
+
+/*
+ * @brief backward of a unary operation. With g the gradient of out, x the
+ * input and y the output, adds g * da(x, y) into a's gradient.
+ */
+template <StaticTensor Out, StaticTensor A, typename Da>
+void unary_backward(Arena const& arena, Out out, A a, Da da) {
+  if constexpr (has_grad(A::location_v.reg)) {
+    for_each_element(
+        [&](auto& ga, auto g, auto x, auto y) { ga += g * da(x, y); },
+        grad_view(arena, a),
+        grad_view(arena, out),
+        view(arena, a),
+        view(arena, out));
+  }
 }
 
 /*
@@ -440,21 +472,49 @@ struct Kernel<LayerOp::Mul> {
 template <>
 struct Kernel<LayerOp::Rsqrt> {
   template <StaticTensor Out, StaticTensor A>
-  static void forward(Arena const&, Out, A) {}
+  static void forward(Arena const& arena, Out out, A a) {
+    using T = typename A::element;
 
+    unary(arena, out, a, [](T x) { return T{1} / std::sqrt(x); });
+  }
+
+  // d/dx x^(-1/2) = -1/2 x^(-3/2) = -y^3 / 2
   template <StaticTensor Out, StaticTensor A>
-  static void backward(Arena const&, Out, A) {}
+  static void backward(Arena const& arena, Out out, A a) {
+    using T = typename A::element;
+
+    unary_backward(arena, out, a, [](T, T y) { return T(-0.5) * y * y * y; });
+  }
 };
 
-// gelu(a): elementwise
+// gelu(a): out = a * cdf(a), elementwise, cdf the standard normal's
 // out has a's shape
 template <>
 struct Kernel<LayerOp::Gelu> {
-  template <StaticTensor Out, StaticTensor A>
-  static void forward(Arena const&, Out, A) {}
+  template <std::floating_point T>
+  static T cdf(T x) {
+    return T(0.5) * (T{1} + std::erf(x / std::numbers::sqrt2_v<T>));
+  }
 
   template <StaticTensor Out, StaticTensor A>
-  static void backward(Arena const&, Out, A) {}
+  static void forward(Arena const& arena, Out out, A a) {
+    using T = typename A::element;
+
+    unary(arena, out, a, [](T x) { return x * cdf(x); });
+  }
+
+  // d/dx x cdf(x) = cdf(x) + x pdf(x)
+  template <StaticTensor Out, StaticTensor A>
+  static void backward(Arena const& arena, Out out, A a) {
+    using T = typename A::element;
+
+    unary_backward(arena, out, a, [](T x, T) {
+      T const pdf = std::exp(T(-0.5) * x * x) * std::numbers::inv_sqrtpi_v<T> /
+          std::numbers::sqrt2_v<T>;
+
+      return cdf(x) + x * pdf;
+    });
+  }
 };
 
 // mean(a): mean over the last axis, which is kept with size 1

@@ -1136,6 +1136,57 @@ int main() {
 
   backward<LayerOp::Transpose>(flip_arena, Tall{}, Wide{});
   check(flip_grad[1] == 6.0f, "transpose backward accumulates");
+
+  auto const near = [](float x, float y) {
+    float const d = x - y;
+    return d < 1e-5f && d > -1e-5f;
+  };
+
+  using Row4In = Tensor<float, Layout<1>{{4}, {1}}, Location{Region::Actvt, 0}>;
+  using Row4Out =
+      Tensor<float, Layout<1>{{4}, {1}}, Location{Region::Actvt, 64}>;
+
+  alignas(64) float unary_actvt[32]{1, 4, 16, 0.25f};
+  alignas(64) float unary_grad[32]{};
+  Arena unary_arena{};
+  unary_arena.regions[static_cast<size_t>(Region::Actvt)] = unary_actvt;
+  unary_arena.grads[static_cast<size_t>(Region::Actvt)] = unary_grad;
+  float const* const unary_out = unary_actvt + 16;
+
+  auto const seed_unary = [&](float a, float b, float c, float d) {
+    float const values[4]{a, b, c, d};
+    for (size_t i = 0; i < 4; ++i) {
+      unary_actvt[i] = values[i];
+      unary_grad[i] = 0.0f;
+      unary_grad[16 + i] = 1.0f;
+    }
+  };
+
+  seed_unary(1, 4, 16, 0.25f);
+  forward<LayerOp::Rsqrt>(unary_arena, Row4Out{}, Row4In{});
+  check(
+      unary_out[0] == 1.0f && unary_out[1] == 0.5f && unary_out[2] == 0.25f &&
+          unary_out[3] == 2.0f,
+      "rsqrt is one over the square root");
+
+  backward<LayerOp::Rsqrt>(unary_arena, Row4Out{}, Row4In{});
+  check(
+      unary_grad[0] == -0.5f && unary_grad[1] == -0.0625f &&
+          unary_grad[2] == -0.0078125f && unary_grad[3] == -4.0f,
+      "rsqrt backward is minus half the output cubed");
+
+  seed_unary(0, 1, -1, 3);
+  forward<LayerOp::Gelu>(unary_arena, Row4Out{}, Row4In{});
+  check(
+      unary_out[0] == 0.0f && near(unary_out[1], 0.8413447f) &&
+          near(unary_out[2], -0.1586553f) && near(unary_out[3], 2.9959503f),
+      "gelu is x times the normal cdf of x");
+
+  backward<LayerOp::Gelu>(unary_arena, Row4Out{}, Row4In{});
+  check(
+      near(unary_grad[0], 0.5f) && near(unary_grad[1], 1.0833155f) &&
+          near(unary_grad[2], -0.0833155f) && near(unary_grad[3], 1.0119457f),
+      "gelu backward is the cdf plus x times the pdf");
 #endif
 
   float square_data[6]{1, 2, 3, 4, 5, 6};
