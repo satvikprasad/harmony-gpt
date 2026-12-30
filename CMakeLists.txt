@@ -52,12 +52,12 @@ enable_testing()
 # there, with -DHARMONY_BACKEND=cpu or -DHARMONY_BACKEND=metal.
 add_subdirectory(engine)
 
-# The audio engine, as the library harmony::audio. Nothing uses it yet.
+# The audio engine, as the library harmony::audio.
 add_subdirectory(audio)
 
 # The trainer: a task and a training loop on top of the engine.
 add_executable(harmony-gpt src/main.cpp)
-target_link_libraries(harmony-gpt PRIVATE harmony::engine)
+target_link_libraries(harmony-gpt PRIVATE harmony::engine harmony::audio)
 
 # Removes unused #includes from every source and header:
 #   cmake --build build --target fix-includes

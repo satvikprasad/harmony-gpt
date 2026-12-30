@@ -1,15 +1,26 @@
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <random>
+#include <string>
+#include <string_view>
+#include <tuple>
+#include <utility>
+#include <vector>
 
 #include "execute.h"
 #include "memory.h"
 #include "model.h"
+#include "notes.h"
 #include "optimizer.h"
 #include "planner.h"
+#include "roughness.h"
+#include "synth.h"
+#include "timbre.h"
+#include "wav.h"
 
 using namespace harmony;
 
@@ -31,6 +42,16 @@ using namespace harmony;
  *
  * Training uses AdamW. Clipping is off by default; AdamW does not need it
  * here.
+ *
+ * usage: harmony-gpt play [wav file]
+ *
+ * Renders a short piece for three voices, written by hand below, to
+ * piece.wav by default, and two more versions on an instrument whose partials
+ * are stretched:
+ *
+ *   piece_stretched.wav          every interval stretched to match the
+ *                                instrument, which is where it sounds smooth
+ *   piece_stretched_untuned.wav  the ordinary notes, which clash
  */
 namespace {
 constexpr uint32_t batch = 32;
@@ -121,9 +142,170 @@ void print_sample(Arena const& arena) {
   }
   std::printf("\n");
 }
+// one voice of the piece: a pitch and a length in 16th notes, in order
+using Line = std::vector<std::pair<int32_t, uint32_t>>;
+
+// lays three lines out as the token sequence the model would emit
+std::vector<audio::Token> to_tokens(std::vector<Line> const& lines) {
+  std::vector<std::vector<audio::Token>> voices;
+  for (Line const& line : lines) {
+    std::vector<audio::Token>& voice = voices.emplace_back();
+    for (auto const& [pitch, length] : line) {
+      voice.push_back(audio::pitch_token(pitch));
+      voice.insert(voice.end(), length - 1, audio::hold_token);
+    }
+  }
+
+  std::vector<audio::Token> tokens{audio::bos_token};
+  for (size_t step = 0; step < voices[0].size(); ++step) {
+    if (step % 16 == 0) {
+      tokens.push_back(audio::bar_token);
+    }
+    for (std::vector<audio::Token> const& voice : voices) {
+      tokens.push_back(voice[step]);
+    }
+  }
+
+  return tokens;
+}
+
+// A minor, F, C, G, twice, then a held A minor chord. Pitch 0 is C2.
+int play(std::string const& path) {
+  // ten steps of the fine grid make a semitone
+  enum : int32_t {
+    F2 = 50,
+    G2 = 70,
+    A2 = 90,
+    C3 = 120,
+    D3 = 140,
+    E3 = 160,
+    G3 = 190,
+    A3 = 210,
+    B3 = 230,
+    C4 = 240,
+    D4 = 260,
+    E4 = 280,
+    F4 = 290,
+    A4 = 330,
+    B4 = 350,
+    C5 = 360,
+    D5 = 380,
+    E5 = 400,
+    F5 = 410,
+    G5 = 430,
+    A5 = 450,
+    B5 = 470,
+    C6 = 480,
+  };
+
+  Line bass;
+  Line middle;
+  for (int pass = 0; pass < 2; ++pass) {
+    bass.insert(
+        bass.end(),
+        {{A2, 8},
+         {E3, 8},
+         {F2, 8},
+         {C3, 8},
+         {C3, 8},
+         {G2, 8},
+         {G2, 8},
+         {D3, 8}});
+
+    for (auto const& [low, mid, high] :
+         {std::array{A3, C4, E4},
+          std::array{A3, C4, F4},
+          std::array{G3, C4, E4},
+          std::array{G3, B3, D4}}) {
+      for (int half = 0; half < 2; ++half) {
+        middle.insert(middle.end(), {{low, 2}, {mid, 2}, {high, 2}, {mid, 2}});
+      }
+    }
+  }
+  bass.push_back({A2, 16});
+  middle.push_back({E4, 16});
+
+  Line const melody{
+      {E5, 6}, {D5, 2}, {C5, 4}, {B4, 2}, {A4, 2}, {C5, 8},  {A4, 4}, {C5, 4},
+      {E5, 6}, {G5, 2}, {E5, 4}, {D5, 2}, {C5, 2}, {D5, 8},  {B4, 4}, {D5, 4},
+      {A5, 4}, {G5, 4}, {E5, 4}, {C5, 4}, {F5, 6}, {E5, 2},  {C5, 8}, {E5, 4},
+      {G5, 4}, {C6, 8}, {B5, 8}, {G5, 4}, {D5, 4}, {C5, 16},
+  };
+
+  // five octaves, so that the stretched notes still fit
+  audio::Tuning const tuning = audio::fine_grid(65.4064, 5);
+  audio::RenderSettings const settings;
+
+  // every interval widened by `stretch`, to the nearest step of the grid
+  auto const tokens_at = [&](double stretch) {
+    std::vector<Line> lines{bass, middle, melody};
+    for (Line& line : lines) {
+      for (auto& [pitch, length] : line) {
+        pitch = static_cast<int32_t>(std::lround(pitch * stretch));
+      }
+    }
+
+    return to_tokens(lines);
+  };
+
+  size_t const dot = path.rfind('.');
+  auto const named = [&](char const* suffix) {
+    return path.substr(0, dot) + suffix +
+        (dot == std::string::npos ? "" : path.substr(dot));
+  };
+
+  struct Version {
+    char const* what;
+    double alpha; // of the instrument
+    double stretch; // of the notes
+    std::string file;
+  };
+  double const stretched = 1.1;
+
+  for (Version const& version : {
+           Version{"harmonic instrument", 1.0, 1.0, path},
+           Version{
+               "stretched instrument, intervals stretched to match",
+               stretched,
+               stretched,
+               named("_stretched")},
+           Version{
+               "stretched instrument, ordinary intervals",
+               stretched,
+               1.0,
+               named("_stretched_untuned")},
+       }) {
+    audio::Piece const piece =
+        audio::decode(tokens_at(version.stretch), tuning.pitch_count);
+    audio::Timbre const timbre = audio::make_timbre(version.alpha, 0.88);
+    audio::Score const scored =
+        audio::score(piece, audio::make_pitch_table(timbre, tuning));
+
+    if (piece.malformed != 0 ||
+        !audio::write_wav(
+            version.file.c_str(),
+            audio::render(piece, timbre, tuning, settings),
+            settings.sample_rate)) {
+      std::fprintf(stderr, "cannot write %s\n", version.file.c_str());
+      return 1;
+    }
+
+    std::printf(
+        "%-52s roughness %.3f per sounding pair  %s\n",
+        version.what,
+        scored.roughness / static_cast<double>(scored.sounding_pairs),
+        version.file.c_str());
+  }
+
+  return 0;
+}
 } // namespace
 
 int main(int argc, char** argv) {
+  if (argc > 1 && std::string_view{argv[1]} == "play") {
+    return play(argc > 2 ? argv[2] : "piece.wav");
+  }
+
   int const steps = argc > 1 ? std::atoi(argv[1]) : 3000;
   float const lr = argc > 2 ? static_cast<float>(std::atof(argv[2])) : 3e-3f;
   float const max_norm =
