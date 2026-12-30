@@ -169,6 +169,24 @@ constexpr auto dummy_model = build_model(dummy_spec);
 
 static_assert(dummy_spec.size() == 63);
 static_assert(index_of(dummy_model, "tokens") == 0);
+
+constexpr auto deep_spec = make_gpt_spec<3>(2, 8, 16, 32);
+constexpr auto deep_model = build_model(deep_spec);
+static_assert(deep_spec.size() == 11 + 3 * 49 + 3);
+static_assert(param_count(dummy_model) == 1'152 + 3'232);
+static_assert(param_count(deep_model) == 1'152 + 3 * 3'232);
+static_assert(index_of(deep_model, "h0.ln_1.gain") == 11);
+static_assert(index_of(deep_model, "h2.resid_2") == 11 + 3 * 49 - 1);
+static_assert(
+    deep_model.nodes[index_of(deep_model, "h1.ln_1.mean")].inputs[0] ==
+    index_of(deep_model, "h0.resid_2"));
+static_assert(
+    deep_model.nodes[index_of(deep_model, "h0.ln_1.mean")].inputs[0] ==
+    index_of(deep_model, "embed"));
+static_assert(
+    deep_model.nodes[index_of(deep_model, "logits")].inputs[0] ==
+    index_of(deep_model, "h2.resid_2"));
+static_assert(index_of(dummy_model, "ln_1.gain") == 11);
 static_assert(index_of(dummy_model, "loss") == 62);
 static_assert(dummy_model.nodes.size() == dummy_spec.size());
 

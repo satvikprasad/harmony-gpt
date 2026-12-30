@@ -4,11 +4,13 @@
  */
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
 #include <string_view>
+#include <utility>
 
 namespace harmony {
 
@@ -210,6 +212,18 @@ constexpr LayerSpec op(
 
 } // namespace make
 
+// the number of trainable values in a model
+template <size_t N>
+constexpr size_t param_count(Model<N> const& model) {
+  size_t count = 0;
+  for (Node const& node : model.nodes) {
+    count +=
+        node.spec.op == LayerOp::Param ? element_count(node.spec.shape) : 0;
+  }
+
+  return count;
+}
+
 template <size_t N>
 constexpr size_t index_of(Model<N> const& model, std::string_view name) {
   for (size_t i = 0; i < N; ++i) {
@@ -232,7 +246,75 @@ constexpr float inv_sqrt(float x) {
 }
 
 // one block, one attention head
-constexpr auto make_gpt_spec(uint32_t B, uint32_t T, uint32_t C, uint32_t V) {
+// a string usable as a template argument
+template <size_t N>
+struct Text {
+  char chars[N]{};
+
+  constexpr Text() = default;
+  constexpr Text(char const (&text)[N]) {
+    for (size_t i = 0; i < N; ++i) {
+      chars[i] = text[i];
+    }
+  }
+};
+
+template <Text prefix, Text suffix>
+struct Scoped {
+  static constexpr auto chars = [] {
+    std::array<char, sizeof(prefix.chars) + sizeof(suffix.chars)> out{};
+    size_t n = 0;
+    for (char const c : prefix.chars) {
+      if (c != 0) {
+        out[n++] = c;
+      }
+    }
+    for (char const c : suffix.chars) {
+      if (c != 0) {
+        out[n++] = c;
+      }
+    }
+
+    return out;
+  }();
+};
+
+// prefix followed by suffix, as a name that lasts for the whole program
+template <Text prefix, Text suffix>
+inline constexpr std::string_view scoped{Scoped<prefix, suffix>::chars.data()};
+
+// "h3." for block 3 of a model with several blocks; nothing for a lone block
+template <size_t Blocks, size_t Block>
+inline constexpr Text<8> block_prefix = [] {
+  Text<8> text;
+  if (Blocks > 1) {
+    size_t n = 0;
+    text.chars[n++] = 'h';
+    if (Block >= 10) {
+      text.chars[n++] = static_cast<char>('0' + Block / 10 % 10);
+    }
+    text.chars[n++] = static_cast<char>('0' + Block % 10);
+    text.chars[n++] = '.';
+  }
+
+  return text;
+}();
+
+template <size_t... N>
+constexpr std::array<LayerSpec, (N + ...)> concat(
+    std::array<LayerSpec, N> const&... parts) {
+  std::array<LayerSpec, (N + ...)> all{};
+  size_t n = 0;
+  ((std::copy(parts.begin(), parts.end(), all.begin() + n), n += N), ...);
+
+  return all;
+}
+
+// one transformer block reading `in`: attention, then a feed-forward layer,
+// each behind a layer norm and added back. Its output is p + "resid_2".
+template <Text p>
+constexpr auto
+make_block(uint32_t B, uint32_t T, uint32_t C, std::string_view in) {
   using namespace make;
 
   uint32_t const H = 4 * C; // feed-forward width
@@ -240,6 +322,176 @@ constexpr auto make_gpt_spec(uint32_t B, uint32_t T, uint32_t C, uint32_t V) {
   constexpr FillSpec weight = normal(0.02f);
 
   return std::to_array<LayerSpec>({
+      param(scoped<p, "ln_1.gain">, shape({C}), ones()),
+      param(scoped<p, "ln_1.bias">, shape({C}), zeros()),
+      op(scoped<p, "ln_1.mean">, LayerOp::Mean, {in}, shape({B, T, 1})),
+      op(scoped<p, "ln_1.centered">,
+         LayerOp::Sub,
+         {in, scoped<p, "ln_1.mean">},
+         shape({B, T, C})),
+      op(scoped<p, "ln_1.squared">,
+         LayerOp::Mul,
+         {scoped<p, "ln_1.centered">, scoped<p, "ln_1.centered">},
+         shape({B, T, C})),
+      op(scoped<p, "ln_1.var">,
+         LayerOp::Mean,
+         {scoped<p, "ln_1.squared">},
+         shape({B, T, 1})),
+      op(scoped<p, "ln_1.var_eps">,
+         LayerOp::Add,
+         {scoped<p, "ln_1.var">, "ln_eps"},
+         shape({B, T, 1})),
+      op(scoped<p, "ln_1.inv_std">,
+         LayerOp::Rsqrt,
+         {scoped<p, "ln_1.var_eps">},
+         shape({B, T, 1})),
+      op(scoped<p, "ln_1.normed">,
+         LayerOp::Mul,
+         {scoped<p, "ln_1.centered">, scoped<p, "ln_1.inv_std">},
+         shape({B, T, C})),
+      op(scoped<p, "ln_1.scaled">,
+         LayerOp::Mul,
+         {scoped<p, "ln_1.normed">, scoped<p, "ln_1.gain">},
+         shape({B, T, C})),
+      op(scoped<p, "ln_1">,
+         LayerOp::Add,
+         {scoped<p, "ln_1.scaled">, scoped<p, "ln_1.bias">},
+         shape({B, T, C})),
+
+      param(scoped<p, "attn.wq">, shape({C, C}), weight),
+      param(scoped<p, "attn.wk">, shape({C, C}), weight),
+      param(scoped<p, "attn.wv">, shape({C, C}), weight),
+      op(scoped<p, "attn.q">,
+         LayerOp::MatMul,
+         {scoped<p, "ln_1">, scoped<p, "attn.wq">},
+         shape({B, T, C})),
+      op(scoped<p, "attn.k">,
+         LayerOp::MatMul,
+         {scoped<p, "ln_1">, scoped<p, "attn.wk">},
+         shape({B, T, C})),
+      op(scoped<p, "attn.v">,
+         LayerOp::MatMul,
+         {scoped<p, "ln_1">, scoped<p, "attn.wv">},
+         shape({B, T, C})),
+      op(scoped<p, "attn.k_t">,
+         LayerOp::Transpose,
+         {scoped<p, "attn.k">},
+         shape({B, C, T})),
+      op(scoped<p, "attn.scores">,
+         LayerOp::MatMul,
+         {scoped<p, "attn.q">, scoped<p, "attn.k_t">},
+         shape({B, T, T})),
+      op(scoped<p, "attn.scaled">,
+         LayerOp::Mul,
+         {scoped<p, "attn.scores">, "attn_scale"},
+         shape({B, T, T})),
+      op(scoped<p, "attn.masked">,
+         LayerOp::Add,
+         {scoped<p, "attn.scaled">, "causal_mask"},
+         shape({B, T, T})),
+      op(scoped<p, "attn.weights">,
+         LayerOp::Softmax,
+         {scoped<p, "attn.masked">},
+         shape({B, T, T})),
+      op(scoped<p, "attn.mixed">,
+         LayerOp::MatMul,
+         {scoped<p, "attn.weights">, scoped<p, "attn.v">},
+         shape({B, T, C})),
+      param(scoped<p, "attn.wo">, shape({C, C}), weight),
+      param(scoped<p, "attn.bo">, shape({C}), zeros()),
+      op(scoped<p, "attn.proj">,
+         LayerOp::MatMul,
+         {scoped<p, "attn.mixed">, scoped<p, "attn.wo">},
+         shape({B, T, C})),
+      op(scoped<p, "attn">,
+         LayerOp::Add,
+         {scoped<p, "attn.proj">, scoped<p, "attn.bo">},
+         shape({B, T, C})),
+
+      op(scoped<p, "resid_1">,
+         LayerOp::Add,
+         {in, scoped<p, "attn">},
+         shape({B, T, C})),
+
+      param(scoped<p, "ln_2.gain">, shape({C}), ones()),
+      param(scoped<p, "ln_2.bias">, shape({C}), zeros()),
+      op(scoped<p, "ln_2.mean">,
+         LayerOp::Mean,
+         {scoped<p, "resid_1">},
+         shape({B, T, 1})),
+      op(scoped<p, "ln_2.centered">,
+         LayerOp::Sub,
+         {scoped<p, "resid_1">, scoped<p, "ln_2.mean">},
+         shape({B, T, C})),
+      op(scoped<p, "ln_2.squared">,
+         LayerOp::Mul,
+         {scoped<p, "ln_2.centered">, scoped<p, "ln_2.centered">},
+         shape({B, T, C})),
+      op(scoped<p, "ln_2.var">,
+         LayerOp::Mean,
+         {scoped<p, "ln_2.squared">},
+         shape({B, T, 1})),
+      op(scoped<p, "ln_2.var_eps">,
+         LayerOp::Add,
+         {scoped<p, "ln_2.var">, "ln_eps"},
+         shape({B, T, 1})),
+      op(scoped<p, "ln_2.inv_std">,
+         LayerOp::Rsqrt,
+         {scoped<p, "ln_2.var_eps">},
+         shape({B, T, 1})),
+      op(scoped<p, "ln_2.normed">,
+         LayerOp::Mul,
+         {scoped<p, "ln_2.centered">, scoped<p, "ln_2.inv_std">},
+         shape({B, T, C})),
+      op(scoped<p, "ln_2.scaled">,
+         LayerOp::Mul,
+         {scoped<p, "ln_2.normed">, scoped<p, "ln_2.gain">},
+         shape({B, T, C})),
+      op(scoped<p, "ln_2">,
+         LayerOp::Add,
+         {scoped<p, "ln_2.scaled">, scoped<p, "ln_2.bias">},
+         shape({B, T, C})),
+
+      param(scoped<p, "mlp.w_fc">, shape({C, H}), weight),
+      param(scoped<p, "mlp.b_fc">, shape({H}), zeros()),
+      op(scoped<p, "mlp.fc_mm">,
+         LayerOp::MatMul,
+         {scoped<p, "ln_2">, scoped<p, "mlp.w_fc">},
+         shape({B, T, H})),
+      op(scoped<p, "mlp.fc">,
+         LayerOp::Add,
+         {scoped<p, "mlp.fc_mm">, scoped<p, "mlp.b_fc">},
+         shape({B, T, H})),
+      op(scoped<p, "mlp.act">,
+         LayerOp::Gelu,
+         {scoped<p, "mlp.fc">},
+         shape({B, T, H})),
+      param(scoped<p, "mlp.w_proj">, shape({H, C}), weight),
+      param(scoped<p, "mlp.b_proj">, shape({C}), zeros()),
+      op(scoped<p, "mlp.proj_mm">,
+         LayerOp::MatMul,
+         {scoped<p, "mlp.act">, scoped<p, "mlp.w_proj">},
+         shape({B, T, C})),
+      op(scoped<p, "mlp.proj">,
+         LayerOp::Add,
+         {scoped<p, "mlp.proj_mm">, scoped<p, "mlp.b_proj">},
+         shape({B, T, C})),
+
+      op(scoped<p, "resid_2">,
+         LayerOp::Add,
+         {scoped<p, "resid_1">, scoped<p, "mlp.proj">},
+         shape({B, T, C})),
+  });
+}
+
+// token ids to a loss, through `Blocks` blocks of one attention head each
+template <size_t Blocks = 1>
+constexpr auto make_gpt_spec(uint32_t B, uint32_t T, uint32_t C, uint32_t V) {
+  using namespace make;
+
+  constexpr FillSpec weight = normal(0.02f);
+
+  auto const head = std::to_array<LayerSpec>({
       input("tokens", DType::I32, shape({B, T})),
       input("targets", DType::I32, shape({B, T})),
       input("positions", DType::I32, shape({T})),
@@ -254,117 +506,30 @@ constexpr auto make_gpt_spec(uint32_t B, uint32_t T, uint32_t C, uint32_t V) {
       op("tok_emb", LayerOp::Gather, {"wte", "tokens"}, shape({B, T, C})),
       op("pos_emb", LayerOp::Gather, {"wpe", "positions"}, shape({T, C})),
       op("embed", LayerOp::Add, {"tok_emb", "pos_emb"}, shape({B, T, C})),
+  });
 
-      param("ln_1.gain", shape({C}), ones()),
-      param("ln_1.bias", shape({C}), zeros()),
-      op("ln_1.mean", LayerOp::Mean, {"embed"}, shape({B, T, 1})),
-      op("ln_1.centered",
-         LayerOp::Sub,
-         {"embed", "ln_1.mean"},
-         shape({B, T, C})),
-      op("ln_1.squared",
-         LayerOp::Mul,
-         {"ln_1.centered", "ln_1.centered"},
-         shape({B, T, C})),
-      op("ln_1.var", LayerOp::Mean, {"ln_1.squared"}, shape({B, T, 1})),
-      op("ln_1.var_eps",
-         LayerOp::Add,
-         {"ln_1.var", "ln_eps"},
-         shape({B, T, 1})),
-      op("ln_1.inv_std", LayerOp::Rsqrt, {"ln_1.var_eps"}, shape({B, T, 1})),
-      op("ln_1.normed",
-         LayerOp::Mul,
-         {"ln_1.centered", "ln_1.inv_std"},
-         shape({B, T, C})),
-      op("ln_1.scaled",
-         LayerOp::Mul,
-         {"ln_1.normed", "ln_1.gain"},
-         shape({B, T, C})),
-      op("ln_1", LayerOp::Add, {"ln_1.scaled", "ln_1.bias"}, shape({B, T, C})),
+  auto const blocks = [&]<size_t... I>(std::index_sequence<I...>) {
+    return concat(
+        make_block<block_prefix<Blocks, I>>(
+            B,
+            T,
+            C,
+            I == 0 ? std::string_view{"embed"}
+                   : scoped<
+                         block_prefix<Blocks, I == 0 ? 0 : I - 1>,
+                         "resid_2">)...);
+  }(std::make_index_sequence<Blocks>());
 
-      param("attn.wq", shape({C, C}), weight),
-      param("attn.wk", shape({C, C}), weight),
-      param("attn.wv", shape({C, C}), weight),
-      op("attn.q", LayerOp::MatMul, {"ln_1", "attn.wq"}, shape({B, T, C})),
-      op("attn.k", LayerOp::MatMul, {"ln_1", "attn.wk"}, shape({B, T, C})),
-      op("attn.v", LayerOp::MatMul, {"ln_1", "attn.wv"}, shape({B, T, C})),
-      op("attn.k_t", LayerOp::Transpose, {"attn.k"}, shape({B, C, T})),
-      op("attn.scores",
-         LayerOp::MatMul,
-         {"attn.q", "attn.k_t"},
-         shape({B, T, T})),
-      op("attn.scaled",
-         LayerOp::Mul,
-         {"attn.scores", "attn_scale"},
-         shape({B, T, T})),
-      op("attn.masked",
-         LayerOp::Add,
-         {"attn.scaled", "causal_mask"},
-         shape({B, T, T})),
-      op("attn.weights", LayerOp::Softmax, {"attn.masked"}, shape({B, T, T})),
-      op("attn.mixed",
-         LayerOp::MatMul,
-         {"attn.weights", "attn.v"},
-         shape({B, T, C})),
-      param("attn.wo", shape({C, C}), weight),
-      param("attn.bo", shape({C}), zeros()),
-      op("attn.proj",
-         LayerOp::MatMul,
-         {"attn.mixed", "attn.wo"},
-         shape({B, T, C})),
-      op("attn", LayerOp::Add, {"attn.proj", "attn.bo"}, shape({B, T, C})),
+  std::string_view const last =
+      scoped<block_prefix<Blocks, Blocks - 1>, "resid_2">;
 
-      op("resid_1", LayerOp::Add, {"embed", "attn"}, shape({B, T, C})),
-
-      param("ln_2.gain", shape({C}), ones()),
-      param("ln_2.bias", shape({C}), zeros()),
-      op("ln_2.mean", LayerOp::Mean, {"resid_1"}, shape({B, T, 1})),
-      op("ln_2.centered",
-         LayerOp::Sub,
-         {"resid_1", "ln_2.mean"},
-         shape({B, T, C})),
-      op("ln_2.squared",
-         LayerOp::Mul,
-         {"ln_2.centered", "ln_2.centered"},
-         shape({B, T, C})),
-      op("ln_2.var", LayerOp::Mean, {"ln_2.squared"}, shape({B, T, 1})),
-      op("ln_2.var_eps",
-         LayerOp::Add,
-         {"ln_2.var", "ln_eps"},
-         shape({B, T, 1})),
-      op("ln_2.inv_std", LayerOp::Rsqrt, {"ln_2.var_eps"}, shape({B, T, 1})),
-      op("ln_2.normed",
-         LayerOp::Mul,
-         {"ln_2.centered", "ln_2.inv_std"},
-         shape({B, T, C})),
-      op("ln_2.scaled",
-         LayerOp::Mul,
-         {"ln_2.normed", "ln_2.gain"},
-         shape({B, T, C})),
-      op("ln_2", LayerOp::Add, {"ln_2.scaled", "ln_2.bias"}, shape({B, T, C})),
-
-      param("mlp.w_fc", shape({C, H}), weight),
-      param("mlp.b_fc", shape({H}), zeros()),
-      op("mlp.fc_mm", LayerOp::MatMul, {"ln_2", "mlp.w_fc"}, shape({B, T, H})),
-      op("mlp.fc", LayerOp::Add, {"mlp.fc_mm", "mlp.b_fc"}, shape({B, T, H})),
-      op("mlp.act", LayerOp::Gelu, {"mlp.fc"}, shape({B, T, H})),
-      param("mlp.w_proj", shape({H, C}), weight),
-      param("mlp.b_proj", shape({C}), zeros()),
-      op("mlp.proj_mm",
-         LayerOp::MatMul,
-         {"mlp.act", "mlp.w_proj"},
-         shape({B, T, C})),
-      op("mlp.proj",
-         LayerOp::Add,
-         {"mlp.proj_mm", "mlp.b_proj"},
-         shape({B, T, C})),
-
-      op("resid_2", LayerOp::Add, {"resid_1", "mlp.proj"}, shape({B, T, C})),
-
+  auto const tail = std::to_array<LayerSpec>({
       param("w_head", shape({C, V}), weight),
-      op("logits", LayerOp::MatMul, {"resid_2", "w_head"}, shape({B, T, V})),
+      op("logits", LayerOp::MatMul, {last, "w_head"}, shape({B, T, V})),
       op("loss", LayerOp::CrossEntropy, {"logits", "targets"}, shape({})),
   });
+
+  return concat(head, blocks, tail);
 }
 
 constexpr auto make_dummy_spec() {
