@@ -52,6 +52,9 @@ enable_testing()
 # there, with -DHARMONY_BACKEND=cpu or -DHARMONY_BACKEND=metal.
 add_subdirectory(engine)
 
+# The audio engine, as the library harmony::audio. Nothing uses it yet.
+add_subdirectory(audio)
+
 # The trainer: a task and a training loop on top of the engine.
 add_executable(harmony-gpt src/main.cpp)
 target_link_libraries(harmony-gpt PRIVATE harmony::engine)
@@ -64,6 +67,8 @@ if(CLANG_INCLUDE_CLEANER)
   file(GLOB_RECURSE fix_includes_files CONFIGURE_DEPENDS
     ${PROJECT_SOURCE_DIR}/engine/*.h
     ${PROJECT_SOURCE_DIR}/engine/*.cpp
+    ${PROJECT_SOURCE_DIR}/audio/*.h
+    ${PROJECT_SOURCE_DIR}/audio/*.cpp
     ${PROJECT_SOURCE_DIR}/src/*.h
     ${PROJECT_SOURCE_DIR}/src/*.cpp)
 
