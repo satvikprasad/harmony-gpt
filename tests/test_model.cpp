@@ -902,6 +902,65 @@ int main() {
   check(
       result[0] == 1.0f && result[2] == 9.0f && result[5] == 36.0f,
       "mul squares a tensor when both operands are the same");
+
+  // backward: g is the gradient arriving at the result
+  alignas(64) float actvt_grad[32]{};
+  float wgt_grad[3]{};
+  kernel_arena.grads[static_cast<size_t>(Region::Actvt)] = actvt_grad;
+  kernel_arena.grads[static_cast<size_t>(Region::Wgt)] = wgt_grad;
+  float* const g = actvt_grad + 16;
+  float const* const matrix_grad = actvt_grad;
+
+  auto const reset_grads = [&] {
+    for (float& v : actvt_grad) {
+      v = 0.0f;
+    }
+    for (float& v : wgt_grad) {
+      v = 0.0f;
+    }
+    for (size_t i = 0; i < 6; ++i) {
+      g[i] = static_cast<float>(i + 1);
+    }
+  };
+
+  reset_grads();
+  backward<LayerOp::Add>(kernel_arena, Result{}, Matrix{}, Row{});
+  check(
+      matrix_grad[0] == 1.0f && matrix_grad[5] == 6.0f && wgt_grad[0] == 5.0f &&
+          wgt_grad[1] == 7.0f && wgt_grad[2] == 9.0f,
+      "add backward passes g to a and sums it over b's repeated axis");
+
+  reset_grads();
+  backward<LayerOp::Sub>(kernel_arena, Result{}, Matrix{}, Row{});
+  check(
+      matrix_grad[0] == 1.0f && matrix_grad[5] == 6.0f &&
+          wgt_grad[0] == -5.0f && wgt_grad[1] == -7.0f && wgt_grad[2] == -9.0f,
+      "sub backward negates the gradient of the second operand");
+
+  reset_grads();
+  backward<LayerOp::Mul>(kernel_arena, Result{}, Matrix{}, Row{});
+  check(
+      matrix_grad[0] == 10.0f && matrix_grad[1] == 40.0f &&
+          matrix_grad[2] == 90.0f && matrix_grad[3] == 40.0f &&
+          matrix_grad[4] == 100.0f && matrix_grad[5] == 180.0f &&
+          wgt_grad[0] == 17.0f && wgt_grad[1] == 29.0f && wgt_grad[2] == 45.0f,
+      "mul backward scales g by the other operand");
+
+  reset_grads();
+  backward<LayerOp::Mul>(kernel_arena, Result{}, Matrix{}, Scalar{});
+  check(
+      matrix_grad[0] == 0.5f && matrix_grad[5] == 3.0f,
+      "backward skips an operand in a region without a gradient");
+
+  reset_grads();
+  backward<LayerOp::Mul>(kernel_arena, Result{}, Matrix{}, Matrix{});
+  check(
+      matrix_grad[0] == 2.0f && matrix_grad[1] == 8.0f &&
+          matrix_grad[5] == 72.0f,
+      "mul backward adds both contributions when a tensor is used twice");
+
+  backward<LayerOp::Mul>(kernel_arena, Result{}, Matrix{}, Matrix{});
+  check(matrix_grad[5] == 144.0f, "backward accumulates into a gradient");
 #endif
 
   execute_forward<dummy_model, dummy_plan>(arena);

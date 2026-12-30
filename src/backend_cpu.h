@@ -25,6 +25,46 @@ void binary(Arena const& arena, Out out, A a, B b, F f) {
   for_each_element(
       [&](auto& r, auto x, auto y) { r = f(x, y); }, out_view, a_view, b_view);
 }
+
+/*
+ * @brief backward of a binary operation. With g the gradient of out, adds
+ * da(g, a, b) into a's gradient and db(g, a, b) into b's.
+ *
+ * b's gradient is written through the same broadcast as its value, so the
+ * contributions along a repeated axis add up into one element. An operand
+ * whose region has no gradient is skipped.
+ */
+template <
+    StaticTensor Out,
+    StaticTensor A,
+    StaticTensor B,
+    typename Da,
+    typename Db>
+void binary_backward(Arena const& arena, Out out, A a, B b, Da da, Db db) {
+  static_assert(a.layout_v.shape == out.layout_v.shape);
+
+  auto const g_view = grad_view(arena, out);
+  auto const a_view = view(arena, a);
+  auto const b_view = broadcast_to<A::layout_v>(view(arena, b));
+
+  if constexpr (has_grad(A::location_v.reg)) {
+    for_each_element(
+        [&](auto& ga, auto g, auto x, auto y) { ga += da(g, x, y); },
+        grad_view(arena, a),
+        g_view,
+        a_view,
+        b_view);
+  }
+
+  if constexpr (has_grad(B::location_v.reg)) {
+    for_each_element(
+        [&](auto& gb, auto g, auto x, auto y) { gb += db(g, x, y); },
+        broadcast_to<A::layout_v>(grad_view(arena, b)),
+        g_view,
+        a_view,
+        b_view);
+  }
+}
 } // namespace
 
 // input: filled from outside before the pass, nothing to compute
@@ -100,7 +140,15 @@ struct Kernel<LayerOp::Add> {
   }
 
   template <StaticTensor Out, StaticTensor A, StaticTensor B>
-  static void backward(Arena const&, Out, A, B) {}
+  static void backward(Arena const& arena, Out out, A a, B b) {
+    binary_backward(
+        arena,
+        out,
+        a,
+        b,
+        [](auto g, auto, auto) { return g; },
+        [](auto g, auto, auto) { return g; });
+  }
 };
 
 // sub(a, b): out = a - b, elementwise
@@ -113,7 +161,15 @@ struct Kernel<LayerOp::Sub> {
   }
 
   template <StaticTensor Out, StaticTensor A, StaticTensor B>
-  static void backward(Arena const&, Out, A, B) {}
+  static void backward(Arena const& arena, Out out, A a, B b) {
+    binary_backward(
+        arena,
+        out,
+        a,
+        b,
+        [](auto g, auto, auto) { return g; },
+        [](auto g, auto, auto) { return -g; });
+  }
 };
 
 // mul(a, b): out = a * b, elementwise
@@ -126,7 +182,15 @@ struct Kernel<LayerOp::Mul> {
   }
 
   template <StaticTensor Out, StaticTensor A, StaticTensor B>
-  static void backward(Arena const&, Out, A, B) {}
+  static void backward(Arena const& arena, Out out, A a, B b) {
+    binary_backward(
+        arena,
+        out,
+        a,
+        b,
+        [](auto g, auto, auto y) { return g * y; },
+        [](auto g, auto x, auto) { return g * x; });
+  }
 };
 
 // rsqrt(a): out = 1 / sqrt(a), elementwise
