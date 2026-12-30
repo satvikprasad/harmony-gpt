@@ -687,6 +687,32 @@ static_assert(!Indexable<DummyView, int>);
 static_assert(!Indexable<DummyView, int, int, int>);
 static_assert(!Indexable<DummyView, float, float>);
 
+template <Layout layout>
+constexpr size_t visits() {
+  size_t n = 0;
+  for_each_index<layout>([&](auto...) { ++n; });
+
+  return n;
+}
+
+static_assert(visits<Layout<3>{{2, 3, 4}, {12, 4, 1}}>() == 24);
+static_assert(visits<Layout<1>{{5}, {1}}>() == 5);
+static_assert(visits<Layout<0>{}>() == 1);
+static_assert(visits<Layout<2>{{3, 0}, {0, 1}}>() == 0);
+
+constexpr bool visits_in_row_major_order() {
+  size_t next = 0;
+  bool ordered = true;
+  for_each_index<Layout<3>{{2, 3, 4}, {12, 4, 1}}>(
+      [&](size_t i, size_t j, size_t k) {
+        ordered = ordered && i * 12 + j * 4 + k == next;
+        ++next;
+      });
+
+  return ordered && next == 24;
+}
+static_assert(visits_in_row_major_order());
+
 /* true if build_model rejects these layers by throwing */
 template <size_t N>
 bool rejects(ModelSpec<N> const& layers) {
@@ -799,6 +825,16 @@ int main() {
       wpe_data[0] == 1.0f && wpe_data[3 * 16 + 5] == 2.0f &&
           wpe_data[7 * 16 + 15] == 3.0f && table(3, 5) == 2.0f,
       "a view indexes a tensor through its strides");
+
+  float grid_data[6]{};
+  constexpr Layout<2> grid_layout{{2, 3}, {3, 1}};
+  View<float, grid_layout> const grid{grid_data};
+  for_each_index<grid_layout>(
+      [&](auto... i) { grid(i...) = static_cast<float>((i + ...)); });
+  check(
+      grid_data[0] == 0.0f && grid_data[2] == 2.0f && grid_data[3] == 1.0f &&
+          grid_data[5] == 3.0f,
+      "for_each_index hands a view one index per axis");
 
   execute_forward<dummy_model, dummy_plan>(arena);
   check(true, "the forward pass runs every node of the dummy model");

@@ -100,4 +100,22 @@ View<T, rows_layout<layout>()> rows(View<T, layout> view) {
   return {view.ptr};
 }
 
+/*
+ * @brief calls f(i, j, ...) once for every index of a layout, in row-major
+ * order: the outermost axis varies slowest. A scalar gets one call, f().
+ *
+ * @tparam layout the layout whose shape is walked
+ * @tparam Axis the axis this level loops over; leave it at 0
+ */
+template <Layout layout, size_t Axis = 0, typename F, std::integral... I>
+constexpr void for_each_index(F&& f, I... i) {
+  if constexpr (Axis == layout.rank_v) {
+    f(i...);
+  } else {
+    for (size_t n = 0; n < layout.shape[Axis]; ++n) {
+      for_each_index<layout, Axis + 1>(f, i..., n);
+    }
+  }
+}
+
 } // namespace harmony
