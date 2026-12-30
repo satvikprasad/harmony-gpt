@@ -3,3 +3,4 @@ build/
 /loss.csv
 /loss.png
 /*.wav
+/data/
