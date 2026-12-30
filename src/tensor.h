@@ -2,6 +2,8 @@
 
 #include <cstddef>
 
+namespace harmony {
+
 /*
  * NOTE(satvik): CuTe-inspired abstractions, layouts and shapes at compile time
  */
@@ -16,3 +18,5 @@ template <typename T, Layout layout>
 struct Tensor {
   T* ptr;
 };
+
+} // namespace harmony

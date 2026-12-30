@@ -3,6 +3,8 @@
 #include "model.h"
 #include "planner.h"
 
+using namespace harmony;
+
 namespace {
 constexpr auto model = build_model(dummy_spec);
 constexpr auto memory_plan = plan(model);

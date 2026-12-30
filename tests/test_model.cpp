@@ -7,6 +7,8 @@
 #include "model.h"
 #include "planner.h"
 
+using namespace harmony;
+
 /* Tests for build_model. The compile-time cases are static_asserts, so they
    are checked by building this file. The failure cases run in main, because a
    build_model call that throws cannot appear in a constant expression. */

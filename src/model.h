@@ -10,6 +10,8 @@
 #include <initializer_list>
 #include <string_view>
 
+namespace harmony {
+
 inline constexpr size_t max_rank = 4;
 inline constexpr size_t max_inputs = 3;
 
@@ -350,3 +352,5 @@ constexpr auto make_dummy_spec() {
 constexpr auto dummy_spec = make_dummy_spec();
 
 } // namespace
+
+} // namespace harmony

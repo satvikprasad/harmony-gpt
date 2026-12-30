@@ -3,6 +3,8 @@
 #include <array>
 #include "model.h"
 
+namespace harmony {
+
 enum class Region { Wgt, Const, Inp, Actvt, None };
 constexpr inline size_t region_count = static_cast<size_t>(Region::None);
 
@@ -90,3 +92,5 @@ constexpr Plan<N> plan(Model<N> const& model) {
 
   return p;
 }
+
+} // namespace harmony
