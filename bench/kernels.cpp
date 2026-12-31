@@ -51,21 +51,26 @@ double seconds_since(clock_type::time_point start) {
   return std::chrono::duration<double>(clock_type::now() - start).count();
 }
 
-// the best time of one call of f, measured in batches for `budget` seconds
+// the best time of one call of f, measured in batches for `budget` seconds.
+// The batches double in size, and one counts only once it runs for a
+// millisecond: the clock ticks every 42 ns, so a single short call can read
+// as taking no time at all.
 template <typename F>
 double best_time(double budget, F&& f) {
   f();
 
   double best = 1e30;
   double spent = 0.0;
-  for (size_t calls = 1; spent < budget; calls *= 2) {
+  for (size_t calls = 1; spent < budget || best == 1e30; calls *= 2) {
     auto const start = clock_type::now();
     for (size_t n = 0; n < calls; ++n) {
       f();
     }
     double const took = seconds_since(start);
 
-    best = std::min(best, took / static_cast<double>(calls));
+    if (took >= 1e-3) {
+      best = std::min(best, took / static_cast<double>(calls));
+    }
     spent += took;
   }
 
@@ -125,41 +130,49 @@ struct Report {
 };
 
 // floating-point operations a second for one core doing nothing but
-// multiply-adds on values held in registers
+// multiply-adds on values held in registers: sixteen sums at once, which is
+// four units with four in flight each. The best of several runs is taken,
+// since anything else the machine does can only make a run slower.
 double peak_flops() {
-  size_t const rounds = 100'000'000;
-  auto const start = clock_type::now();
+  size_t const rounds = 20'000'000;
+  double best = 0.0;
+
+  for (int rep = 0; rep < 8; ++rep) {
+    auto const start = clock_type::now();
 
 #if defined(__ARM_NEON)
-  float32x4_t acc[16];
-  for (float32x4_t& a : acc) {
-    a = vdupq_n_f32(0.0f);
-  }
-  float32x4_t const x = vdupq_n_f32(1.000001f);
-  float32x4_t const y = vdupq_n_f32(0.999999f);
-  for (size_t i = 0; i < rounds; ++i) {
+    float32x4_t acc[16];
     for (float32x4_t& a : acc) {
-      a = vfmaq_f32(a, x, y);
+      a = vdupq_n_f32(0.0f);
     }
-  }
-  volatile float sink = 0.0f;
-  for (float32x4_t const& a : acc) {
-    sink = sink + vgetq_lane_f32(a, 0);
-  }
-  double const flops = static_cast<double>(rounds) * 16 * 4 * 2;
+    float32x4_t const x = vdupq_n_f32(1.000001f);
+    float32x4_t const y = vdupq_n_f32(0.999999f);
+    for (size_t i = 0; i < rounds; ++i) {
+      for (float32x4_t& a : acc) {
+        a = vfmaq_f32(a, x, y);
+      }
+    }
+    volatile float sink = 0.0f;
+    for (float32x4_t const& a : acc) {
+      sink = sink + vgetq_lane_f32(a, 0);
+    }
+    double const flops = static_cast<double>(rounds) * 16 * 4 * 2;
 #else
-  volatile float sink = 0.0f;
-  float acc[16]{};
-  for (size_t i = 0; i < rounds; ++i) {
-    for (float& a : acc) {
-      a = a + 1.000001f * 0.999999f;
+    volatile float sink = 0.0f;
+    float acc[16]{};
+    for (size_t i = 0; i < rounds; ++i) {
+      for (float& a : acc) {
+        a = a + 1.000001f * 0.999999f;
+      }
     }
-  }
-  sink = acc[0];
-  double const flops = static_cast<double>(rounds) * 16 * 2;
+    sink = acc[0];
+    double const flops = static_cast<double>(rounds) * 16 * 2;
 #endif
 
-  return flops / seconds_since(start);
+    best = std::max(best, flops / seconds_since(start));
+  }
+
+  return best;
 }
 
 // bytes a second for one core reading two large arrays and writing a third
