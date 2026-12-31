@@ -9,7 +9,7 @@ namespace harmony {
  * NOTE(satvik): CuTe-inspired abstractions, layouts and shapes at compile time
  */
 
-enum class Region { Wgt, Const, Inp, Actvt, None };
+enum class Region { Wgt, Const, Inp, Actvt, Scratch, None };
 constexpr inline size_t region_count = static_cast<size_t>(Region::None);
 
 struct Location {

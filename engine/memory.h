@@ -45,6 +45,10 @@ Arena alloc(Plan<N> const& plan) {
   Arena a{};
 
   for (size_t i = 0; i < region_count; ++i) {
+    if (plan.region_sz[i] == 0) {
+      continue;
+    }
+
     a.regions[i] = map_region(plan.region_sz[i]);
     if (a.regions[i] == nullptr) {
       throw "failed to allocate region.";

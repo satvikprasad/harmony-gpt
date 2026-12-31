@@ -701,7 +701,7 @@ static_assert(location_of("pos_emb").offset == 1024);
 static_assert(location_of("embed").offset == 1536);
 static_assert(location_of("loss").reg == Region::Actvt);
 
-static_assert(region_count == 4);
+static_assert(region_count == 5);
 static_assert(dummy_plan.region_sz.size() == region_count);
 
 constexpr size_t region_size(Region reg) {
@@ -720,9 +720,20 @@ constexpr bool dummy_region_sizes_are_right() {
     end[r] = tensor_end > end[r] ? tensor_end : end[r];
   }
 
+  // scratch holds no tensor
+  end[static_cast<size_t>(Region::Scratch)] = region_size(Region::Scratch);
+
   return end == dummy_plan.region_sz;
 }
 static_assert(dummy_region_sizes_are_right());
+
+// scratch is the largest any kernel asks for. The most is asked by the
+// product into the mlp's hidden layer, 16 wide into 64, going back: a block
+// of 32 by 64 of the output's gradient, then the weight turned, 64 by 16
+static_assert(pack_rows == 32);
+static_assert(scratch_size(dummy_model, index_of(dummy_model, "loss")) == 0);
+static_assert(
+    region_size(Region::Scratch) == (32 * 64 + 64 * 16) * sizeof(float));
 
 static_assert(region_size(Region::Wgt) == 17536);
 static_assert(region_size(Region::Const) == 384);
@@ -1961,13 +1972,16 @@ int main(int argc, char** argv) {
   View<float, Layout<3>{{2, gk, gm}, {gk * gm, gm, 1}}> const b_stored{gb};
   View<float, Layout<3>{{2, gn, gm}, {gn * gm, gm, 1}}> const g_stored{gg};
 
-  auto const matches = [&](auto c_view, auto a_view, auto b_view) {
+  auto const matches = [&](auto c_view,
+                           auto a_view,
+                           auto b_view,
+                           float* scratch = nullptr) {
     constexpr auto shape = c_view.layout_v.shape;
     constexpr size_t inner_size = a_view.layout_v.shape[2];
     std::vector<float> got(shape[0] * shape[1] * shape[2], 0.5f);
     View<float, Layout<3>{shape, {shape[1] * shape[2], shape[2], 1}}> const out{
         got.data()};
-    gemm(out, a_view, b_view);
+    gemm(out, a_view, b_view, scratch);
 
     bool close = true;
     for (size_t batch = 0; batch < shape[0]; ++batch) {
@@ -2095,6 +2109,79 @@ int main(int argc, char** argv) {
   check(
       ragged_close,
       "a shared output with ragged edges matches three plain loops");
+
+  // a forward product with ragged sides and scratch to pack into: with the
+  // matrix unit built in, blocks of a are packed and the product runs there
+  constexpr size_t pn = 70;
+  static float pa[3 * pn * rk];
+  static float pb[rk * rm];
+  static float packed_got[3 * pn * rm];
+  static float packed_want[3 * pn * rm];
+  static float pack_scratch[pack_rows * rk];
+  for (size_t i = 0; i < 3 * pn * rk; ++i) {
+    gemm_state = gemm_state * 1664525u + 1013904223u;
+    pa[i] = static_cast<float>(gemm_state >> 8) / 8388608.0f - 1.0f;
+  }
+  for (size_t i = 0; i < rk * rm; ++i) {
+    gemm_state = gemm_state * 1664525u + 1013904223u;
+    pb[i] = static_cast<float>(gemm_state >> 8) / 8388608.0f - 1.0f;
+  }
+  for (size_t i = 0; i < 3 * pn * rm; ++i) {
+    packed_got[i] = 0.75f;
+    packed_want[i] = 0.75f;
+  }
+  View<float, Layout<3>{{3, pn, rk}, {pn * rk, rk, 1}}> const a_packed{pa};
+  View<float, Layout<3>{{3, rk, rm}, {0, rm, 1}}> const b_packed{pb};
+  gemm(
+      View<float, Layout<3>{{3, pn, rm}, {pn * rm, rm, 1}}>{packed_got},
+      a_packed,
+      b_packed,
+      pack_scratch);
+  for (size_t batch = 0; batch < 3; ++batch) {
+    for (size_t i = 0; i < pn; ++i) {
+      for (size_t q = 0; q < rk; ++q) {
+        for (size_t j = 0; j < rm; ++j) {
+          packed_want[(batch * pn + i) * rm + j] +=
+              a_packed(batch, i, q) * b_packed(batch, q, j);
+        }
+      }
+    }
+  }
+  bool packed_close = true;
+  for (size_t i = 0; i < 3 * pn * rm; ++i) {
+    float const miss = packed_got[i] - packed_want[i];
+    packed_close = packed_close && miss < 1e-3f && miss > -1e-3f;
+  }
+  check(
+      packed_close,
+      "a forward product given scratch matches three plain loops");
+
+  // the same shapes going back. The gradient of a reads b down its columns,
+  // so both are packed, with b shared by the batch and with a b for every
+  // batch element. The gradient of such a b needs no packing.
+  static float pg[3 * pn * rm];
+  static float pb_own[3 * rk * rm];
+  static float both_scratch[pack_rows * rm + rm * rk];
+  for (size_t i = 0; i < 3 * pn * rm; ++i) {
+    gemm_state = gemm_state * 1664525u + 1013904223u;
+    pg[i] = static_cast<float>(gemm_state >> 8) / 8388608.0f - 1.0f;
+  }
+  for (size_t i = 0; i < 3 * rk * rm; ++i) {
+    gemm_state = gemm_state * 1664525u + 1013904223u;
+    pb_own[i] = static_cast<float>(gemm_state >> 8) / 8388608.0f - 1.0f;
+  }
+  View<float, Layout<3>{{3, pn, rm}, {pn * rm, rm, 1}}> const g_packed{pg};
+  View<float, Layout<3>{{3, rk, rm}, {rk * rm, rm, 1}}> const b_own{pb_own};
+
+  check(
+      matches(a_packed, g_packed, transposed(b_packed), both_scratch),
+      "the gradient of a given scratch matches three plain loops");
+  check(
+      matches(a_packed, g_packed, transposed(b_own), both_scratch),
+      "so it does when every batch element has a b of its own");
+  check(
+      matches(b_own, transposed(a_packed), g_packed),
+      "and so does the gradient of such a b, which packs nothing");
 #endif
 
   float square_data[6]{1, 2, 3, 4, 5, 6};

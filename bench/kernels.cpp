@@ -237,6 +237,9 @@ template <StaticTensor Last>
 struct Workspace {
   std::vector<float> values;
   std::vector<float> grads;
+  // more than any product here packs: a block of one operand and the whole
+  // of the other
+  std::vector<float> scratch = std::vector<float>(size_t{1} << 20);
   Arena arena{};
 
   Workspace()
@@ -250,6 +253,7 @@ struct Workspace {
 
     arena.regions[static_cast<size_t>(Region::Actvt)] = values.data();
     arena.grads[static_cast<size_t>(Region::Actvt)] = grads.data();
+    arena.regions[static_cast<size_t>(Region::Scratch)] = scratch.data();
   }
 };
 

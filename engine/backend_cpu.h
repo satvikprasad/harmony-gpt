@@ -385,61 +385,138 @@ void add_dots_tile(View<T, c_tile> c, View<T, a_tile> a, View<T, b_tile> b) {
 
 #if defined(HARMONY_SME)
 /*
- * @brief c += a * b over one tile of a matrix product on the matrix unit,
- * for views over (batch, p, row, column): everything c does not move along,
- * then a block of c of up to 32 by 32. a is read in order along its rows
- * and b along its columns.
+ * @brief turns lines of numbers on their side. There are `count` lines of
+ * `length` numbers, each read in order and `line_stride` apart. Out come,
+ * for every position along a line, the `count` numbers there, side by side,
+ * `out_stride` apart.
  *
- * The block of c is held in the unit's four 16 by 16 tiles. Each step loads
- * up to 32 numbers of a and 32 of b, and four instructions add every
+ * Sixteen lines at a time are loaded across a tile of the matrix unit, one
+ * line to a row, and the tile is stored back out column by column.
+ */
+__attribute__((target("sme"))) void transpose_lines(
+    float* out,
+    size_t out_stride,
+    float const* lines,
+    size_t line_stride,
+    size_t count,
+    size_t length) __arm_streaming __arm_inout("za") {
+  constexpr size_t side = 16;
+
+  for (size_t first = 0; first < count; first += side) {
+    svbool_t const down = svwhilelt_b32_u64(first, count);
+
+    for (size_t at = 0; at < length; at += side) {
+      svbool_t const across = svwhilelt_b32_u64(at, length);
+
+      for (size_t r = first; r < count && r < first + side; ++r) {
+        svld1_hor_za32(
+            0,
+            static_cast<uint32_t>(r - first),
+            across,
+            lines + r * line_stride + at);
+      }
+      for (size_t q = at; q < length && q < at + side; ++q) {
+        svst1_ver_za32(
+            0,
+            static_cast<uint32_t>(q - at),
+            down,
+            out + q * out_stride + first);
+      }
+    }
+  }
+}
+
+// transpose_lines for a caller outside the unit's mode
+[[maybe_unused]] __arm_locally_streaming __arm_new("za")
+    __attribute__((target("sme"))) void pack_lines(
+        float* out,
+        size_t out_stride,
+        float const* lines,
+        size_t line_stride,
+        size_t count,
+        size_t length) {
+  transpose_lines(out, out_stride, lines, line_stride, count, length);
+}
+
+/*
+ * @brief c += a * b on the matrix unit, for views over
+ * (outer, p, row, column): an axis outside the sum, the summed index, then
+ * a block of c of up to 32 by 32. a is read in order along its rows and b
+ * along its columns.
+ *
+ * The block of c is held in the unit's four 16 by 16 tiles. Each step of p
+ * loads up to 32 numbers of a and 32 of b, and four instructions add every
  * product of one with the other into the block: 1,024 multiply-adds. A
  * block at an edge is the same code with shorter masks.
  *
- * The unit only works in its own mode, which costs something to enter and
- * leave, so a tile takes the whole batch with it.
+ * The outer axis is whatever the walk leaves to this kernel so that the
+ * unit's mode, which costs something to enter and leave, is entered once
+ * for all of it. Where c has a stride of 0 along it, as a weight's gradient
+ * has along the batch, one block gathers the sum over the whole axis.
+ * Otherwise every index is a block of its own, as along a row of tiles.
+ *
+ * Where a is stored row by row, the numbers a step needs lie apart. Its
+ * block, the same for every outer index, is first packed into scratch with
+ * each step's numbers side by side, by transpose_lines.
+ *
+ * @param scratch room for 32 floats for every step of p, when a is packed
  */
 template <Layout c_tile, Layout a_tile, Layout b_tile>
 __attribute__((target("sme"))) __arm_locally_streaming __arm_new("za") void add_outer_tile(
     View<float, c_tile> c,
     View<float, a_tile> a,
-    View<float, b_tile> b) {
-  constexpr size_t batches = c_tile.shape[0];
+    View<float, b_tile> b,
+    float* scratch = nullptr) {
+  constexpr size_t outers = c_tile.shape[0];
   constexpr size_t k = c_tile.shape[1];
   constexpr size_t rows = c_tile.shape[2];
   constexpr size_t columns = c_tile.shape[3];
   constexpr size_t side = 16;
+  constexpr bool gathered = c_tile.stride[0] == 0;
 
   static_assert(
       rows <= 2 * side && columns <= 2 * side,
       "add_outer_tile: a block is at most 32 by 32");
   static_assert(
-      c_tile.stride[0] == 0 && c_tile.stride[1] == 0 && c_tile.stride[3] == 1,
-      "add_outer_tile: c must stay put along the batch and the summed index "
-      "and be read in order along its columns");
+      c_tile.stride[1] == 0 && c_tile.stride[3] == 1,
+      "add_outer_tile: c must stay put along the summed index and be read "
+      "in order along its columns");
+  constexpr bool packs = a_tile.stride[2] != 1;
   static_assert(
-      a_tile.stride[2] == 1 && b_tile.stride[3] == 1,
-      "add_outer_tile: a must be read in order along its rows and b along "
-      "its columns");
+      b_tile.stride[3] == 1,
+      "add_outer_tile: b must be read in order along its columns");
+  static_assert(
+      !packs || (a_tile.stride[0] == 0 && a_tile.stride[1] == 1),
+      "add_outer_tile: an a that is packed must be the same block for every "
+      "outer index and be read in order along the summed index");
+
+  if (packs) {
+    transpose_lines(scratch, 2 * side, a.ptr, a_tile.stride[2], rows, k);
+  }
 
   svbool_t const top = svwhilelt_b32_u64(0, rows);
   svbool_t const bottom = svwhilelt_b32_u64(side, rows);
   svbool_t const left = svwhilelt_b32_u64(0, columns);
   svbool_t const right = svwhilelt_b32_u64(side, columns);
 
-  for (size_t r = 0; r < rows && r < side; ++r) {
-    float const* const row = c.ptr + r * c_tile.stride[2];
-    svld1_hor_za32(0, static_cast<uint32_t>(r), left, row);
-    svld1_hor_za32(1, static_cast<uint32_t>(r), right, row + side);
-  }
-  for (size_t r = side; r < rows; ++r) {
-    float const* const row = c.ptr + r * c_tile.stride[2];
-    svld1_hor_za32(2, static_cast<uint32_t>(r - side), left, row);
-    svld1_hor_za32(3, static_cast<uint32_t>(r - side), right, row + side);
-  }
+  for (size_t outer = 0; outer < outers; ++outer) {
+    float* const block = c.ptr + outer * c_tile.stride[0];
 
-  for (size_t batch = 0; batch < batches; ++batch) {
-    float const* from_a = a.ptr + batch * a_tile.stride[0];
-    float const* from_b = b.ptr + batch * b_tile.stride[0];
+    if (!gathered || outer == 0) {
+      for (size_t r = 0; r < rows && r < side; ++r) {
+        float const* const row = block + r * c_tile.stride[2];
+        svld1_hor_za32(0, static_cast<uint32_t>(r), left, row);
+        svld1_hor_za32(1, static_cast<uint32_t>(r), right, row + side);
+      }
+      for (size_t r = side; r < rows; ++r) {
+        float const* const row = block + r * c_tile.stride[2];
+        svld1_hor_za32(2, static_cast<uint32_t>(r - side), left, row);
+        svld1_hor_za32(3, static_cast<uint32_t>(r - side), right, row + side);
+      }
+    }
+
+    float const* from_a = packs ? scratch : a.ptr + outer * a_tile.stride[0];
+    float const* from_b = b.ptr + outer * b_tile.stride[0];
 
     for (size_t p = 0; p < k; ++p) {
       svfloat32_t const a_top = svld1_f32(top, from_a);
@@ -452,27 +529,30 @@ __attribute__((target("sme"))) __arm_locally_streaming __arm_new("za") void add_
       svmopa_za32_f32_m(2, bottom, left, a_bottom, b_left);
       svmopa_za32_f32_m(3, bottom, right, a_bottom, b_right);
 
-      from_a += a_tile.stride[1];
+      from_a += packs ? 2 * side : a_tile.stride[1];
       from_b += b_tile.stride[1];
     }
-  }
 
-  for (size_t r = 0; r < rows && r < side; ++r) {
-    float* const row = c.ptr + r * c_tile.stride[2];
-    svst1_hor_za32(0, static_cast<uint32_t>(r), left, row);
-    svst1_hor_za32(1, static_cast<uint32_t>(r), right, row + side);
-  }
-  for (size_t r = side; r < rows; ++r) {
-    float* const row = c.ptr + r * c_tile.stride[2];
-    svst1_hor_za32(2, static_cast<uint32_t>(r - side), left, row);
-    svst1_hor_za32(3, static_cast<uint32_t>(r - side), right, row + side);
+    if (!gathered || outer + 1 == outers) {
+      for (size_t r = 0; r < rows && r < side; ++r) {
+        float* const row = block + r * c_tile.stride[2];
+        svst1_hor_za32(0, static_cast<uint32_t>(r), left, row);
+        svst1_hor_za32(1, static_cast<uint32_t>(r), right, row + side);
+      }
+      for (size_t r = side; r < rows; ++r) {
+        float* const row = block + r * c_tile.stride[2];
+        svst1_hor_za32(2, static_cast<uint32_t>(r - side), left, row);
+        svst1_hor_za32(3, static_cast<uint32_t>(r - side), right, row + side);
+      }
+    }
   }
 }
 #endif
 
 // what a tile of a matrix product is: a block of c that scaled runs of b
-// are added into, a block of dot products, or a block held in the matrix unit
-enum class Tile { Scaled, Dots, Outer };
+// are added into, a block of dot products, a block held in the matrix unit
+// that gathers the whole batch, or a row of blocks held there in turn
+enum class Tile { Scaled, Dots, Outer, Rows };
 
 /*
  * @brief whether a product over (batch, i, p, j) can be walked by tiles held
@@ -491,6 +571,29 @@ constexpr bool outer_tile_fits() {
 
   return std::is_same_v<T, float> && c.stride[0] == 0 && c.stride[3] == 1 &&
       a.stride[1] == 1 && b.stride[3] == 1 && products >= (size_t{1} << 16);
+#else
+  return false;
+#endif
+}
+
+/*
+ * @brief whether a product over (batch, i, p, j) can be walked on the matrix
+ * unit by rows of tiles. At each step of p the unit needs the numbers of a
+ * down a block of rows and the numbers of b along a block of columns. Each
+ * operand must either lie that way in memory already or be read in order
+ * along the summed index, so that it can be packed.
+ */
+template <typename T, Layout c, Layout a, Layout b>
+constexpr bool rows_tile_fits() {
+#if defined(HARMONY_SME)
+  size_t products = 1;
+  for (size_t extent : c.shape) {
+    products *= extent;
+  }
+
+  return std::is_same_v<T, float> && c.stride[3] == 1 &&
+      (a.stride[1] == 1 || a.stride[2] == 1) &&
+      (b.stride[3] == 1 || b.stride[2] == 1) && products >= (size_t{1} << 16);
 #else
   return false;
 #endif
@@ -515,6 +618,11 @@ struct Span {
  * scaled runs of b into it. Dots: c stays put along the summed index, so a
  * tile is a block of dot products. Outer: the tile is held in the matrix
  * unit and takes the batch with it, which c does not move along either.
+ * Rows: a row of tiles is held in the matrix unit one after another. If the
+ * rows of a they share are not stored side by side, they are packed into
+ * scratch first.
+ * @param scratch room for a block of a, for Rows that pack: pack_rows by
+ * the length of the summed index
  */
 template <
     Tile kind,
@@ -523,7 +631,7 @@ template <
     typename C,
     typename A,
     typename B>
-void walk_tiles(C c, A a, B b) {
+void walk_tiles(C c, A a, B b, void* scratch = nullptr) {
   if constexpr (rows.count > 0 && columns.count > 0) {
     using Axes = std::array<size_t, 4>;
     using Blocked = std::array<size_t, 6>;
@@ -539,18 +647,29 @@ void walk_tiles(C c, A a, B b) {
     // the blocks outside, rows of tiles first, then the axes a kernel walks
     static constexpr Blocked tiles = kind == Tile::Scaled
         ? Blocked{1, 0, 4, 3, 2, 5} // (p, i, j)
-        : kind == Tile::Dots ? Blocked{1, 0, 4, 2, 5, 3} // (i, j, p)
-                             : Blocked{1, 4, 0, 3, 2, 5}; // (batch, p, i, j)
-    constexpr size_t walked = kind == Tile::Outer ? 4 : 3;
+        : kind == Tile::Dots  ? Blocked{1, 0, 4, 2, 5, 3} // (i, j, p)
+        : kind == Tile::Outer ? Blocked{1, 4, 0, 3, 2, 5} // (batch, p, i, j)
+                              : Blocked{1, 0, 4, 3, 2, 5}; // (j block, p, i, j)
+    constexpr size_t walked = kind == Tile::Outer || kind == Tile::Rows ? 4 : 3;
 
-    auto const kernel = [](auto c_tile, auto a_tile, auto b_tile) {
+    auto const kernel = [scratch](auto c_tile, auto a_tile, auto b_tile) {
+      static_cast<void>(scratch);
+
       if constexpr (kind == Tile::Scaled) {
         add_scaled_tile(c_tile, a_tile, b_tile);
       } else if constexpr (kind == Tile::Dots) {
         add_dots_tile(c_tile, a_tile, b_tile);
       } else {
 #if defined(HARMONY_SME)
-        add_outer_tile(c_tile, a_tile, b_tile);
+        if constexpr (kind == Tile::Outer) {
+          add_outer_tile(c_tile, a_tile, b_tile);
+        } else {
+          static_assert(
+              a_tile.layout_v.shape[2] <= pack_rows,
+              "walk_tiles: a row of tiles is taller than the scratch");
+
+          add_outer_tile(c_tile, a_tile, b_tile, static_cast<float*>(scratch));
+        }
 #endif
       }
     };
@@ -564,7 +683,9 @@ void walk_tiles(C c, A a, B b) {
     constexpr size_t products = part[0] * part[1] * part[2] * part[3];
     constexpr size_t worth_sharing = size_t{1} << 20;
 
-    if constexpr (kind != Tile::Outer && products >= worth_sharing) {
+    if constexpr (
+        kind != Tile::Outer && kind != Tile::Rows &&
+        products >= worth_sharing) {
       parallel_for_each_block<walked>(
           kernel,
           permuted<tiles>(blocked(c)),
@@ -578,6 +699,31 @@ void walk_tiles(C c, A a, B b) {
           permuted<tiles>(blocked(b)));
     }
   }
+}
+
+/*
+ * @brief walks a whole product over (batch, i, p, j) by tiles of one kind.
+ * Where the rows or columns of c do not divide into whole tiles, the strips
+ * left along its bottom and right edges get narrower tiles.
+ */
+template <Tile kind, typename C, typename A, typename B>
+void walk_product(C c, A a, B b, void* scratch = nullptr) {
+  constexpr size_t n = C::layout_v.shape[1];
+  constexpr size_t m = C::layout_v.shape[3];
+  constexpr bool in_unit = kind == Tile::Outer || kind == Tile::Rows;
+
+  constexpr size_t tile_rows = in_unit ? pack_rows : 4;
+  constexpr size_t tile_columns = in_unit ? 32 : kind == Tile::Scaled ? 16 : 4;
+  constexpr Span rows{0, n - n % tile_rows, tile_rows};
+  constexpr Span rows_left{rows.count, n % tile_rows, n % tile_rows};
+  constexpr Span columns{0, m - m % tile_columns, tile_columns};
+  constexpr Span columns_left{
+      columns.count, m % tile_columns, m % tile_columns};
+
+  walk_tiles<kind, rows, columns>(c, a, b, scratch);
+  walk_tiles<kind, rows, columns_left>(c, a, b, scratch);
+  walk_tiles<kind, rows_left, columns>(c, a, b, scratch);
+  walk_tiles<kind, rows_left, columns_left>(c, a, b, scratch);
 }
 
 /*
@@ -627,9 +773,18 @@ constexpr std::array<size_t, 4> walk_order() {
  *
  * A contraction over any named indices is the same three steps with more
  * axes in the space.
+ *
+ * @param scratch the arena's scratch region, if the caller has one. With it,
+ * a product that would suit the matrix unit but for the order its operands
+ * are stored in is packed and run there. It holds pack_rows by k for a,
+ * then k by m for b.
  */
 template <typename T, Layout c_layout, Layout a_layout, Layout b_layout>
-void gemm(View<T, c_layout> c, View<T, a_layout> a, View<T, b_layout> b) {
+void gemm(
+    View<T, c_layout> c,
+    View<T, a_layout> a,
+    View<T, b_layout> b,
+    [[maybe_unused]] void* scratch = nullptr) {
   static_assert(
       c_layout.rank_v == 3 && a_layout.rank_v == 3 && b_layout.rank_v == 3,
       "gemm: views must be (batch, row, column)");
@@ -664,34 +819,80 @@ void gemm(View<T, c_layout> c, View<T, a_layout> a, View<T, b_layout> b) {
   // A tile is a block of c held in registers while the summed index passes
   // through it: 4 rows of 16 when c moves along the innermost index, j, and
   // 4 dot products by 4 when c stays put and the summed index is innermost.
-  // A product that fits the matrix unit gets blocks of 32 by 32 there.
-  // Where the rows or columns of c do not divide into whole tiles, the
-  // strips left along its bottom and right edges get narrower tiles.
+  // A product that fits the matrix unit gets blocks of 32 by 32 there, as
+  // it stands or, given scratch to pack a into, after packing.
   constexpr size_t inner = order[3];
-  constexpr Tile kind =
-      outer_tile_fits<T, c_space.layout_v, a_space.layout_v, b_space.layout_v>()
-      ? Tile::Outer
-      : inner == 3 ? Tile::Scaled
-                   : Tile::Dots;
+
+  if constexpr (
+      outer_tile_fits<
+          T,
+          c_space.layout_v,
+          a_space.layout_v,
+          b_space.layout_v>()) {
+    walk_product<Tile::Outer>(c_space, a_space, b_space);
+    return;
+  }
+
+  if constexpr (
+      rows_tile_fits<
+          T,
+          c_space.layout_v,
+          a_space.layout_v,
+          b_space.layout_v>()) {
+#if defined(HARMONY_SME)
+    constexpr bool packs_a = a_space.layout_v.stride[1] != 1;
+    constexpr bool packs_b = b_space.layout_v.stride[3] != 1;
+
+    if constexpr (!packs_a && !packs_b) {
+      walk_product<Tile::Rows>(c_space, a_space, b_space);
+      return;
+    } else if (scratch != nullptr) {
+      float* const a_room = static_cast<float*>(scratch);
+
+      if constexpr (!packs_b) {
+        walk_product<Tile::Rows>(c_space, a_space, b_space, a_room);
+      } else {
+        // b is read down its columns, as a weight is in the gradient of
+        // what it multiplied. It is packed whole, (p, j) with j in order,
+        // after the room for a block of a: once if the batch shares it,
+        // and otherwise once for each batch element, walked on its own.
+        float* const b_room = a_room + pack_rows * k;
+        constexpr size_t repeats =
+            b_space.layout_v.stride[0] == 0 ? 1 : batches;
+        static constexpr Axes one{batches / repeats, n, k, m};
+
+        for (size_t r = 0; r < repeats; ++r) {
+          pack_lines(
+              b_room,
+              m,
+              b_space.ptr + r * b_space.layout_v.stride[0],
+              b_space.layout_v.stride[3],
+              m,
+              k);
+
+          walk_product<Tile::Rows>(
+              window<one>(c_space, {r, 0, 0, 0}),
+              window<one>(a_space, {r, 0, 0, 0}),
+              View<float, Layout<4>{one, {0, 0, m, 1}}>{b_room},
+              a_room);
+        }
+      }
+
+      return;
+    }
+#endif
+  }
+
   static_assert(
-      kind == Tile::Outer || inner != 1,
+      inner != 1,
       "gemm: no tile is written for a product whose operands are both read "
       "against their rows");
 
-  constexpr size_t tile_rows = kind == Tile::Outer ? 32 : 4;
-  constexpr size_t tile_columns = kind == Tile::Outer ? 32
-      : kind == Tile::Scaled                          ? 16
-                                                      : 4;
-  constexpr Span rows{0, n - n % tile_rows, tile_rows};
-  constexpr Span rows_left{rows.count, n % tile_rows, n % tile_rows};
-  constexpr Span columns{0, m - m % tile_columns, tile_columns};
-  constexpr Span columns_left{
-      columns.count, m % tile_columns, m % tile_columns};
-
-  walk_tiles<kind, rows, columns>(c_space, a_space, b_space);
-  walk_tiles<kind, rows, columns_left>(c_space, a_space, b_space);
-  walk_tiles<kind, rows_left, columns>(c_space, a_space, b_space);
-  walk_tiles<kind, rows_left, columns_left>(c_space, a_space, b_space);
+  if constexpr (inner == 3) {
+    walk_product<Tile::Scaled>(c_space, a_space, b_space);
+  } else {
+    walk_product<Tile::Dots>(c_space, a_space, b_space);
+  }
 }
 } // namespace
 
@@ -902,7 +1103,11 @@ struct Kernel<LayerOp::MatMul> {
     auto const b_view = matrices(broadcast_to<b_batched>(view(arena, b)));
 
     for_each_element([](T& r) { r = T{}; }, out_view);
-    gemm(out_view, a_view, b_view);
+    gemm(
+        out_view,
+        a_view,
+        b_view,
+        arena.regions[static_cast<size_t>(Region::Scratch)]);
   }
 
   template <StaticTensor Out, StaticTensor A, StaticTensor B>
@@ -921,7 +1126,8 @@ struct Kernel<LayerOp::MatMul> {
       gemm(
           matrices(broadcast_to<a_batched>(grad_view(arena, a))),
           g_view,
-          transposed(b_view));
+          transposed(b_view),
+          arena.regions[static_cast<size_t>(Region::Scratch)]);
     }
 
     // b_grad += a^T . g
