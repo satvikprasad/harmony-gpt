@@ -283,22 +283,40 @@ void walk_tiles(C c, A a, B b) {
       return split<4, columns.tile>(split<1, rows.tile>(window<part>(v, from)));
     };
 
-    // the blocks outside, then the three axes a kernel walks
+    // the blocks outside, rows of tiles first, then the three axes a
+    // kernel walks: (i block, batch, j block, ...)
     static constexpr Blocked tiles = Inner == 3
-        ? Blocked{0, 1, 4, 3, 2, 5} // (p, i, j)
-        : Blocked{0, 1, 4, 2, 5, 3}; // (i, j, p)
+        ? Blocked{1, 0, 4, 3, 2, 5} // (p, i, j)
+        : Blocked{1, 0, 4, 2, 5, 3}; // (i, j, p)
 
-    for_each_block<3>(
-        [](auto c_tile, auto a_tile, auto b_tile) {
-          if constexpr (Inner == 3) {
-            add_scaled_tile(c_tile, a_tile, b_tile);
-          } else {
-            add_dots_tile(c_tile, a_tile, b_tile);
-          }
-        },
-        permuted<tiles>(blocked(c)),
-        permuted<tiles>(blocked(a)),
-        permuted<tiles>(blocked(b)));
+    auto const kernel = [](auto c_tile, auto a_tile, auto b_tile) {
+      if constexpr (Inner == 3) {
+        add_scaled_tile(c_tile, a_tile, b_tile);
+      } else {
+        add_dots_tile(c_tile, a_tile, b_tile);
+      }
+    };
+
+    // Rows of tiles are shared out between threads. Two rows of tiles
+    // never write the same element of c, even when c is one matrix shared
+    // by a batch, so the threads cannot collide. A small product stays on
+    // one thread: handing it out would cost more than it saves.
+    constexpr size_t products = part[0] * part[1] * part[2] * part[3];
+    constexpr size_t worth_sharing = size_t{1} << 20;
+
+    if constexpr (products >= worth_sharing) {
+      parallel_for_each_block<3>(
+          kernel,
+          permuted<tiles>(blocked(c)),
+          permuted<tiles>(blocked(a)),
+          permuted<tiles>(blocked(b)));
+    } else {
+      for_each_block<3>(
+          kernel,
+          permuted<tiles>(blocked(c)),
+          permuted<tiles>(blocked(a)),
+          permuted<tiles>(blocked(b)));
+    }
   }
 }
 

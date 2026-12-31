@@ -1818,6 +1818,59 @@ int main(int argc, char** argv) {
   check(
       matches(b_stored, transposed(a_stored), g_stored),
       "and the gradient of b, through a transposed view");
+
+  // products large enough to be shared out between threads: 2 x 96 x 64 x 100
+  constexpr size_t wn = 96;
+  constexpr size_t wk = 64;
+  constexpr size_t wm = 100;
+  static float wa[2 * wn * wk];
+  static float wb[2 * wk * wm];
+  static float wg[2 * wn * wm];
+  for (auto* values : {&wa[0], &wb[0], &wg[0]}) {
+    size_t const count = values == wa ? 2 * wn * wk
+        : values == wb                ? 2 * wk * wm
+                                      : 2 * wn * wm;
+    for (size_t i = 0; i < count; ++i) {
+      gemm_state = gemm_state * 1664525u + 1013904223u;
+      values[i] = static_cast<float>(gemm_state >> 8) / 8388608.0f - 1.0f;
+    }
+  }
+  View<float, Layout<3>{{2, wn, wk}, {wn * wk, wk, 1}}> const a_wide{wa};
+  View<float, Layout<3>{{2, wk, wm}, {wk * wm, wm, 1}}> const b_wide{wb};
+  View<float, Layout<3>{{2, wn, wm}, {wn * wm, wm, 1}}> const g_wide{wg};
+
+  check(
+      matches(g_wide, a_wide, b_wide) &&
+          matches(a_wide, g_wide, transposed(b_wide)),
+      "a product shared out between threads matches three plain loops");
+
+  // one weight's gradient collects from both batch elements: c has a stride
+  // of 0 along the batch, so every thread must keep to its own rows of it
+  static float shared_got[wk * wm];
+  static float shared_want[wk * wm];
+  for (size_t i = 0; i < wk * wm; ++i) {
+    shared_got[i] = 0.25f;
+    shared_want[i] = 0.25f;
+  }
+  gemm(
+      View<float, Layout<3>{{2, wk, wm}, {0, wm, 1}}>{shared_got},
+      transposed(a_wide),
+      g_wide);
+  bool shared_close = true;
+  for (size_t batch = 0; batch < 2; ++batch) {
+    for (size_t q = 0; q < wn; ++q) {
+      for (size_t i = 0; i < wk; ++i) {
+        for (size_t j = 0; j < wm; ++j) {
+          shared_want[i * wm + j] += a_wide(batch, q, i) * g_wide(batch, q, j);
+        }
+      }
+    }
+  }
+  for (size_t i = 0; i < wk * wm; ++i) {
+    float const miss = shared_got[i] - shared_want[i];
+    shared_close = shared_close && miss < 1e-3f && miss > -1e-3f;
+  }
+  check(shared_close, "threads adding into one shared output do not collide");
 #endif
 
   float square_data[6]{1, 2, 3, 4, 5, 6};
