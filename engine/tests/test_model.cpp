@@ -1738,6 +1738,14 @@ int main(int argc, char** argv) {
           block_sums[2] == 96.0f && block_sums[3] == 114.0f,
       "for_each_block hands over one tile at a time");
 
+  std::vector<int> visits(1000, 0);
+  parallel_for(visits.size(), [&](size_t i) { ++visits[i]; });
+  check(
+      worker_count() >= 1 &&
+          std::all_of(
+              visits.begin(), visits.end(), [](int v) { return v == 1; }),
+      "parallel_for calls its body once for every index");
+
   float row_totals[4]{};
   size_t rows_seen = 0;
   for_each_line(

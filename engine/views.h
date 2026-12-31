@@ -5,6 +5,7 @@
 #include <cstddef>
 
 #include "memory.h"
+#include "parallel.h"
 #include "tensor.h"
 
 namespace harmony {
@@ -425,6 +426,36 @@ void for_each_block(F&& f, V first, Vs... rest) {
 
   for_each_index<leading_layout<V::layout_v, Count>()>(
       [&](auto... i) { f(block(first, i...), block(rest, i...)...); });
+}
+
+// a layout without its first axis
+template <Layout layout>
+constexpr Layout<layout.rank_v - 1> rest_layout() {
+  static_assert(layout.rank_v >= 1, "rest_layout: needs an axis");
+
+  return trailing_layout<layout, layout.rank_v - 1>();
+}
+
+// the part of a view at one index of its first axis
+template <typename T, Layout layout>
+View<T, rest_layout<layout>()> at_first(View<T, layout> view, size_t i) {
+  return {view.ptr + i * layout.stride[0]};
+}
+
+/*
+ * @brief for_each_block with the first axis split across threads. Blocks at
+ * different indices of the first axis must not share memory that f writes;
+ * blocks at the same index are walked by one thread, in order.
+ */
+template <size_t Count, typename F, typename V, typename... Vs>
+void parallel_for_each_block(F&& f, V first, Vs... rest) {
+  static_assert(
+      ((V::layout_v.shape == Vs::layout_v.shape) && ...),
+      "parallel_for_each_block: views must have the same shape");
+
+  parallel_for(V::layout_v.shape[0], [&](size_t i) {
+    for_each_block<Count>(f, at_first(first, i), at_first(rest, i)...);
+  });
 }
 
 // for_each_block one axis short: a block is one line of each view
