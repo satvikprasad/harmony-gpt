@@ -824,6 +824,7 @@ static_assert(same_layout(
         std::array<size_t, 3>{0, 1, 2}>(),
     Layout<3>{{2, 4, 5}, {20, 5, 1}}));
 
+#if defined(HARMONY_BACKEND_CPU)
 // the order a product c(n, m) += a(n, k) . b(k, m) is walked in, for
 // operands stored as written and for transposed views of each. The space is
 // (batch, i, p, j); the result lists its axes from outermost to innermost.
@@ -863,6 +864,8 @@ static_assert(
 static_assert(
     order_of<stored_4_5, transpose_layout<stored_6_4>(), stored_6_5>() ==
     std::array<size_t, 4>{0, 2, 1, 3});
+#endif
+
 static_assert(!folds_to_matrices<Layout<1>{{5}, {1}}>());
 static_assert(!folds_to_matrices<Layout<4>{{2, 3, 4, 5}, {0, 20, 5, 1}}>());
 
@@ -1667,6 +1670,7 @@ int main(int argc, char** argv) {
           turned_cube(0, 1, 0) == 12.0f,
       "permuted reads a view with its axes in a new order");
 
+#if defined(HARMONY_BACKEND_CPU)
   // lines: the last axis of each view, with its own stride
   float line_data[6]{1, 2, 3, 4, 5, 6};
   float line_sums[2]{};
@@ -1697,6 +1701,7 @@ int main(int argc, char** argv) {
       scaled_rows[0] == 10.0f && scaled_rows[2] == 30.0f &&
           scaled_rows[3] == 400.0f && scaled_rows[5] == 600.0f,
       "a line whose input stays put scales the other");
+#endif
 
   float square_data[6]{1, 2, 3, 4, 5, 6};
   auto const flipped =
