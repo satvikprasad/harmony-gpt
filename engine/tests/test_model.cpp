@@ -2049,6 +2049,52 @@ int main(int argc, char** argv) {
     shared_close = shared_close && miss < 1e-3f && miss > -1e-3f;
   }
   check(shared_close, "threads adding into one shared output do not collide");
+
+  // a shared output whose sides are not whole blocks of 16 or of 32: with
+  // the matrix unit built in, this runs there, with masked edges
+  constexpr size_t rn = 40;
+  constexpr size_t rk = 45;
+  constexpr size_t rm = 77;
+  static float ra[3 * rn * rk];
+  static float rg[3 * rn * rm];
+  static float ragged_got[rk * rm];
+  static float ragged_want[rk * rm];
+  for (size_t i = 0; i < 3 * rn * rk; ++i) {
+    gemm_state = gemm_state * 1664525u + 1013904223u;
+    ra[i] = static_cast<float>(gemm_state >> 8) / 8388608.0f - 1.0f;
+  }
+  for (size_t i = 0; i < 3 * rn * rm; ++i) {
+    gemm_state = gemm_state * 1664525u + 1013904223u;
+    rg[i] = static_cast<float>(gemm_state >> 8) / 8388608.0f - 1.0f;
+  }
+  for (size_t i = 0; i < rk * rm; ++i) {
+    ragged_got[i] = -0.5f;
+    ragged_want[i] = -0.5f;
+  }
+  View<float, Layout<3>{{3, rn, rk}, {rn * rk, rk, 1}}> const a_ragged{ra};
+  View<float, Layout<3>{{3, rn, rm}, {rn * rm, rm, 1}}> const g_ragged{rg};
+  gemm(
+      View<float, Layout<3>{{3, rk, rm}, {0, rm, 1}}>{ragged_got},
+      transposed(a_ragged),
+      g_ragged);
+  for (size_t batch = 0; batch < 3; ++batch) {
+    for (size_t q = 0; q < rn; ++q) {
+      for (size_t i = 0; i < rk; ++i) {
+        for (size_t j = 0; j < rm; ++j) {
+          ragged_want[i * rm + j] +=
+              a_ragged(batch, q, i) * g_ragged(batch, q, j);
+        }
+      }
+    }
+  }
+  bool ragged_close = true;
+  for (size_t i = 0; i < rk * rm; ++i) {
+    float const miss = ragged_got[i] - ragged_want[i];
+    ragged_close = ragged_close && miss < 1e-3f && miss > -1e-3f;
+  }
+  check(
+      ragged_close,
+      "a shared output with ragged edges matches three plain loops");
 #endif
 
   float square_data[6]{1, 2, 3, 4, 5, 6};
