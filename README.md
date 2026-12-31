@@ -49,9 +49,12 @@ The arguments are `harmony-gpt [steps] [learning rate] [run folder] [corpus
 file] [resume]`, with defaults of 2,000 steps and a peak learning rate of
 0.001. `resume` as the fifth argument starts from the weights already in the
 run folder. The optimiser is AdamW with a warmup, a cosine decay and gradient
-clipping. On an Apple M4 a step takes about 0.8 s, so the default run takes
-about half an hour. The model's size is set by constants at the top of
+clipping. On an Apple M4 a step takes about 0.055 s, so the default run takes
+about two minutes. The model's size is set by constants at the top of
 `src/main.cpp`, because every shape is fixed at compile time.
+
+Large matrix products are split across the machine's performance cores.
+Setting `HARMONY_THREADS=1` keeps everything on one thread.
 
 ## Sample
 
@@ -172,6 +175,7 @@ in `audio/` was written with AI assistance.
 | `engine/tensor.h` | tensor and layout types |
 | `engine/memory.h` | memory regions, gradient and optimiser twins, leaf fills |
 | `engine/views.h` | views over tensors and layout transforms |
+| `engine/parallel.h` | splitting a loop across the performance cores |
 | `engine/backend.h` | kernel interface and backend selection |
 | `engine/backend_cpu.h` | CPU kernels |
 | `engine/backend_metal.h` | Metal kernel stubs |
