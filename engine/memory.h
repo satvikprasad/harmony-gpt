@@ -3,6 +3,7 @@
 #include <unistd.h>
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -155,6 +156,28 @@ void fill_leaves(
           size_t const row = k / columns % rows;
           values[k] =
               column > row ? -std::numeric_limits<float>::infinity() : 0.0f;
+        }
+        break;
+      }
+      case Fill::Rotary: {
+        if (spec.shape.rank < 2 ||
+            spec.shape.dims[spec.shape.rank - 1] % 2 != 0) {
+          throw "a rotary table needs positions and an even width.";
+        }
+
+        // (position, width): pair i of position t holds the cosine and the
+        // sine of t * base^(-2i / width)
+        size_t const width = spec.shape.dims[spec.shape.rank - 1];
+        size_t const positions = spec.shape.dims[spec.shape.rank - 2];
+        for (size_t k = 0; k < count; ++k) {
+          size_t const pair = k % width / 2;
+          double const angle = static_cast<double>(k / width % positions) *
+              std::pow(static_cast<double>(spec.fill.value),
+                       -2.0 * static_cast<double>(pair) /
+                           static_cast<double>(width));
+
+          values[k] = static_cast<float>(
+              k % 2 == 0 ? std::cos(angle) : std::sin(angle));
         }
         break;
       }

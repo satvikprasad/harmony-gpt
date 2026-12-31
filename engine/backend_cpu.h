@@ -761,85 +761,88 @@ struct Kernel<LayerOp::Gelu> {
   }
 };
 
-// rope(a): rotary position encoding. a (..., positions, width), out the same
-// shape. Each position's vector is split into pairs (2i, 2i + 1), and the
-// pair at position t is turned by the angle t * 10000^(-2i / width), so the
-// dot product of two rotated vectors depends on how far apart their
-// positions are and not on where they are.
+// rope(a, table): rotary position encoding. a (..., positions, width), out
+// the same shape, table (positions, width). Each position's vector is split
+// into pairs (2i, 2i + 1), and the pair at position t is turned by an angle
+// that grows with t, so the dot product of two rotated vectors depends on how
+// far apart their positions are and not on where they are. The table holds
+// the cosine and the sine of every angle, written once when leaves are filled.
 template <>
 struct Kernel<LayerOp::Rope> {
-  template <StaticTensor Out, StaticTensor A>
+  template <StaticTensor Out, StaticTensor A, StaticTensor B>
   static void check_shapes() {
+    constexpr auto a_layout = A::layout_v;
+    constexpr auto table_layout = B::layout_v;
+
     static_assert(
         std::floating_point<typename A::element> &&
-            std::is_same_v<typename Out::element, typename A::element>,
-        "rope: out and a must share a floating-point type");
+            std::is_same_v<typename Out::element, typename A::element> &&
+            std::is_same_v<typename B::element, typename A::element>,
+        "rope: out, a and the table must share a floating-point type");
     static_assert(
-        A::layout_v.rank_v >= 2 && Out::layout_v.shape == A::layout_v.shape,
+        a_layout.rank_v >= 2 && Out::layout_v.shape == a_layout.shape,
         "rope: out must have a's shape, with at least two axes");
     static_assert(
-        A::layout_v.shape.back() % 2 == 0, "rope: the width must be even");
+        a_layout.shape.back() % 2 == 0, "rope: the width must be even");
+    static_assert(
+        table_layout.rank_v == 2 &&
+            table_layout.shape[0] == a_layout.shape[a_layout.rank_v - 2] &&
+            table_layout.shape[1] == a_layout.shape.back(),
+        "rope: the table must be (positions, width)");
   }
 
-  // calls f(batch, position, pair, cosine, sine) for every pair of every vector
-  template <Layout layout, typename F>
-  static void for_each_pair(F&& f) {
-    size_t const width = layout.shape[2];
+  template <StaticTensor Out, StaticTensor A, StaticTensor B>
+  static void forward(Arena const& arena, Out out, A a, B b) {
+    using T = typename A::element;
 
-    for (size_t t = 0; t < layout.shape[1]; ++t) {
-      for (size_t i = 0; i < width / 2; ++i) {
-        double const angle = static_cast<double>(t) *
-            std::pow(10000.0,
-                     -2.0 * static_cast<double>(i) /
-                         static_cast<double>(width));
-        double const c = std::cos(angle);
-        double const s = std::sin(angle);
+    check_shapes<Out, A, B>();
 
-        for (size_t batch = 0; batch < layout.shape[0]; ++batch) {
-          f(batch, t, i, c, s);
+    auto const out_view = matrices(view(arena, out));
+    auto const a_view = matrices(view(arena, a));
+    auto const table = view(arena, b);
+    constexpr auto shape = a_view.layout_v.shape;
+
+    for (size_t batch = 0; batch < shape[0]; ++batch) {
+      for (size_t t = 0; t < shape[1]; ++t) {
+        for (size_t i = 0; i < shape[2]; i += 2) {
+          T const x = a_view(batch, t, i);
+          T const y = a_view(batch, t, i + 1);
+          T const c = table(t, i);
+          T const s = table(t, i + 1);
+
+          out_view(batch, t, i) = x * c - y * s;
+          out_view(batch, t, i + 1) = x * s + y * c;
         }
       }
     }
   }
 
-  template <StaticTensor Out, StaticTensor A>
-  static void forward(Arena const& arena, Out out, A a) {
-    using T = typename A::element;
-
-    check_shapes<Out, A>();
-
-    auto const out_view = matrices(view(arena, out));
-    auto const a_view = matrices(view(arena, a));
-
-    for_each_pair<a_view.layout_v>(
-        [&](size_t batch, size_t t, size_t i, double c, double s) {
-          T const x = a_view(batch, t, 2 * i);
-          T const y = a_view(batch, t, 2 * i + 1);
-
-          out_view(batch, t, 2 * i) = static_cast<T>(x * c - y * s);
-          out_view(batch, t, 2 * i + 1) = static_cast<T>(x * s + y * c);
-        });
-  }
-
   // a rotation's transpose turns the other way: a_grad += g turned by -angle
-  template <StaticTensor Out, StaticTensor A>
-  static void backward(Arena const& arena, Out out, A a) {
+  template <StaticTensor Out, StaticTensor A, StaticTensor B>
+  static void backward(Arena const& arena, Out out, A a, B b) {
     using T = typename A::element;
 
-    check_shapes<Out, A>();
+    check_shapes<Out, A, B>();
 
     if constexpr (has_grad(A::location_v.reg)) {
       auto const g_view = matrices(grad_view(arena, out));
       auto const a_grad = matrices(grad_view(arena, a));
+      auto const table = view(arena, b);
+      constexpr auto shape = g_view.layout_v.shape;
 
-      for_each_pair<g_view.layout_v>(
-          [&](size_t batch, size_t t, size_t i, double c, double s) {
-            T const gx = g_view(batch, t, 2 * i);
-            T const gy = g_view(batch, t, 2 * i + 1);
+      for (size_t batch = 0; batch < shape[0]; ++batch) {
+        for (size_t t = 0; t < shape[1]; ++t) {
+          for (size_t i = 0; i < shape[2]; i += 2) {
+            T const gx = g_view(batch, t, i);
+            T const gy = g_view(batch, t, i + 1);
+            T const c = table(t, i);
+            T const s = table(t, i + 1);
 
-            a_grad(batch, t, 2 * i) += static_cast<T>(gx * c + gy * s);
-            a_grad(batch, t, 2 * i + 1) += static_cast<T>(-gx * s + gy * c);
-          });
+            a_grad(batch, t, i) += gx * c + gy * s;
+            a_grad(batch, t, i + 1) += -gx * s + gy * c;
+          }
+        }
+      }
     }
   }
 };

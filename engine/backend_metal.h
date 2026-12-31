@@ -105,11 +105,11 @@ struct Kernel<LayerOp::Gelu> {
 
 template <>
 struct Kernel<LayerOp::Rope> {
-  template <StaticTensor Out, StaticTensor A>
-  static void forward(Arena const&, Out, A) {}
+  template <StaticTensor Out, StaticTensor A, StaticTensor B>
+  static void forward(Arena const&, Out, A, B) {}
 
-  template <StaticTensor Out, StaticTensor A>
-  static void backward(Arena const&, Out, A) {}
+  template <StaticTensor Out, StaticTensor A, StaticTensor B>
+  static void backward(Arena const&, Out, A, B) {}
 };
 
 template <>

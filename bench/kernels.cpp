@@ -379,7 +379,7 @@ void elementwise(Report const& report) {
   measure<LayerOp::Gelu, Out, A>(report, "gelu", label, Rows, 256, 0, 0.0);
   measure<LayerOp::Softmax, Out, A>(
       report, "softmax", label, Rows, 256, 0, 0.0);
-  measure<LayerOp::Rope, Out, A>(report, "rope", label, Rows, 256, 0, 0.0);
+  measure<LayerOp::Rope, Out, A, B>(report, "rope", label, Rows, 256, 0, 0.0);
 }
 
 template <size_t... N>

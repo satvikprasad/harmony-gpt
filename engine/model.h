@@ -80,7 +80,7 @@ constexpr std::string_view op_name(LayerOp op) {
   return names[static_cast<size_t>(op)];
 }
 
-enum class Fill { None, Zeros, Ones, Scalar, Normal, CausalMask };
+enum class Fill { None, Zeros, Ones, Scalar, Normal, CausalMask, Rotary };
 
 struct ShapeSpec {
   std::array<uint32_t, max_rank> dims{};
@@ -199,6 +199,10 @@ constexpr FillSpec normal(float std_dev) {
 }
 constexpr FillSpec causal_mask() {
   return {Fill::CausalMask, 0.0f};
+}
+// the cosine and sine of every position's angle for every pair, for rope
+constexpr FillSpec rotary(float base = 10000.0f) {
+  return {Fill::Rotary, base};
 }
 
 constexpr LayerSpec layer(
@@ -516,8 +520,14 @@ make_block(uint32_t B, uint32_t T, uint32_t C, std::string_view in) {
     return concat(
         before,
         std::to_array<LayerSpec>({
-            op(q, LayerOp::Rope, {scoped<p, "attn.q">}, shape({B, T, C})),
-            op(k, LayerOp::Rope, {scoped<p, "attn.k">}, shape({B, T, C})),
+            op(q,
+               LayerOp::Rope,
+               {scoped<p, "attn.q">, "rope_table"},
+               shape({B, T, C})),
+            op(k,
+               LayerOp::Rope,
+               {scoped<p, "attn.k">, "rope_table"},
+               shape({B, T, C})),
         }),
         after);
   } else {
@@ -566,12 +576,24 @@ constexpr auto make_gpt_spec(uint32_t B, uint32_t T, uint32_t C, uint32_t V) {
     }
   }();
 
-  auto const constants = std::to_array<LayerSpec>({
-      constant("ln_eps", shape({}), scalar(1e-5f)),
-      constant(
-          "attn_scale", shape({}), scalar(inv_sqrt(static_cast<float>(C)))),
-      constant("causal_mask", shape({T, T}), causal_mask()),
-  });
+  auto const constants = [&] {
+    auto const always = std::to_array<LayerSpec>({
+        constant("ln_eps", shape({}), scalar(1e-5f)),
+        constant(
+            "attn_scale", shape({}), scalar(inv_sqrt(static_cast<float>(C)))),
+        constant("causal_mask", shape({T, T}), causal_mask()),
+    });
+
+    if constexpr (features.rope) {
+      return concat(
+          always,
+          std::to_array<LayerSpec>({
+              constant("rope_table", shape({T, C}), rotary()),
+          }));
+    } else {
+      return always;
+    }
+  }();
 
   // the embedding: the token's vector, plus its position's and its voice's
   auto const embedding = [&] {

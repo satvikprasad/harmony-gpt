@@ -141,6 +141,8 @@ static_assert(make::scalar(2.5f).value == 2.5f);
 static_assert(make::normal(0.02f).kind == Fill::Normal);
 static_assert(make::normal(0.02f).value == 0.02f);
 static_assert(make::causal_mask().kind == Fill::CausalMask);
+static_assert(make::rotary().kind == Fill::Rotary);
+static_assert(make::rotary().value == 10000.0f);
 
 constexpr LayerSpec made_input =
     make::input("ids", DType::I32, make::shape({4}));
@@ -197,7 +199,7 @@ static_assert(index_of(dummy_model, "ln_1.gain") == 11);
 constexpr auto rope_spec =
     make_gpt_spec<2, GptFeatures{.rope = true, .voices = true}>(2, 8, 16, 32);
 constexpr auto rope_model = build_model(rope_spec);
-static_assert(rope_spec.size() == 11 + 2 * 51 + 3);
+static_assert(rope_spec.size() == 12 + 2 * 51 + 3);
 static_assert(index_of(rope_model, "voices") == 2);
 static_assert(
     rope_model.nodes[index_of(rope_model, "embed")].inputs[1] ==
@@ -285,10 +287,10 @@ constexpr size_t arity(LayerOp op) {
     case LayerOp::Transpose:
     case LayerOp::Rsqrt:
     case LayerOp::Gelu:
-    case LayerOp::Rope:
     case LayerOp::Mean:
     case LayerOp::Softmax:
       return 1;
+    case LayerOp::Rope:
     case LayerOp::Gather:
     case LayerOp::MatMul:
     case LayerOp::Add:
@@ -1059,6 +1061,7 @@ void* tensor_at(std::array<void*, region_count> const& regions, size_t i) {
           values[k] =
               k % spec.shape.dims[1] > k / spec.shape.dims[1] ? -1e9f : 0.0f;
           break;
+        case Fill::Rotary:
         case Fill::None:
           break;
       }
@@ -1514,14 +1517,26 @@ int main(int argc, char** argv) {
       Layout<3>{{1, 3, 4}, {12, 4, 1}},
       Location{Region::Actvt, 64}>;
 
+  using Angles =
+      Tensor<float, Layout<2>{{3, 4}, {4, 1}}, Location{Region::Const, 0}>;
+
   alignas(64) float rope_actvt[32]{1, 0, 1, 0, 1, 0, 1, 0, 3, 4, 0.5f, -2};
   alignas(64) float rope_grad[32]{};
+  // pair 0 turns by the position, pair 1 by a hundredth of it
+  float rope_table[12]{};
+  for (size_t t = 0; t < 3; ++t) {
+    rope_table[t * 4 + 0] = std::cos(static_cast<float>(t));
+    rope_table[t * 4 + 1] = std::sin(static_cast<float>(t));
+    rope_table[t * 4 + 2] = std::cos(0.01f * static_cast<float>(t));
+    rope_table[t * 4 + 3] = std::sin(0.01f * static_cast<float>(t));
+  }
   Arena rope_arena{};
+  rope_arena.regions[static_cast<size_t>(Region::Const)] = rope_table;
   rope_arena.regions[static_cast<size_t>(Region::Actvt)] = rope_actvt;
   rope_arena.grads[static_cast<size_t>(Region::Actvt)] = rope_grad;
   float const* const turned = rope_actvt + 16;
 
-  forward<LayerOp::Rope>(rope_arena, TurnedOut{}, Turned{});
+  forward<LayerOp::Rope>(rope_arena, TurnedOut{}, Turned{}, Angles{});
   check(
       turned[0] == 1.0f && turned[1] == 0.0f && turned[2] == 1.0f &&
           turned[3] == 0.0f,
@@ -1541,7 +1556,7 @@ int main(int argc, char** argv) {
   for (size_t k = 0; k < 4; ++k) {
     rope_actvt[8 + k] = rope_actvt[k];
   }
-  forward<LayerOp::Rope>(rope_arena, TurnedOut{}, Turned{});
+  forward<LayerOp::Rope>(rope_arena, TurnedOut{}, Turned{}, Angles{});
   float const dot_12 = turned[4] * turned[8] + turned[5] * turned[9] +
       turned[6] * turned[10] + turned[7] * turned[11];
   check(
@@ -1582,8 +1597,8 @@ int main(int argc, char** argv) {
     rope_grad[k] = 0.0f;
     rope_grad[16 + k] = rope_g[k];
   }
-  forward<LayerOp::Rope>(rope_arena, TurnedOut{}, Turned{});
-  backward<LayerOp::Rope>(rope_arena, TurnedOut{}, Turned{});
+  forward<LayerOp::Rope>(rope_arena, TurnedOut{}, Turned{}, Angles{});
+  backward<LayerOp::Rope>(rope_arena, TurnedOut{}, Turned{}, Angles{});
   for (size_t k = 0; k < 12; ++k) {
     through_forward += rope_g[k] * turned[k];
     through_backward += rope_grad[k] * rope_x[k];
@@ -1591,7 +1606,7 @@ int main(int argc, char** argv) {
   check(
       near(through_forward, through_backward) && rope_grad[0] == rope_g[0],
       "rope backward turns the gradient back the other way");
-  backward<LayerOp::Rope>(rope_arena, TurnedOut{}, Turned{});
+  backward<LayerOp::Rope>(rope_arena, TurnedOut{}, Turned{}, Angles{});
   check(near(rope_grad[0], 2.0f * rope_g[0]), "rope backward accumulates");
 
   using Grid23 =
@@ -2021,6 +2036,21 @@ int main(int argc, char** argv) {
       (gradients_match<rope_model, rope_plan>(32)),
       "two blocks with rotary positions and a voice table match finite "
       "differences");
+
+  // the rotary table: (8 positions, width 16), filled with the leaves
+  Arena const table_arena = alloc(rope_plan);
+  fill_leaves(table_arena, rope_model, rope_plan, 1);
+  auto const angles =
+      view_at<rope_model, rope_plan, index_of(rope_model, "rope_table")>(
+          table_arena);
+  check(
+      angles(0, 0) == 1.0f && angles(0, 1) == 0.0f && angles(0, 14) == 1.0f &&
+          near(angles(3, 0), std::cos(3.0f)) &&
+          near(angles(3, 1), std::sin(3.0f)) &&
+          near(angles(5, 2), std::cos(5.0f * std::pow(10000.0f, -0.125f))) &&
+          near(angles(5, 3), std::sin(5.0f * std::pow(10000.0f, -0.125f))),
+      "fill_leaves writes the cosine and sine of every rotary angle");
+  dealloc(table_arena, rope_plan);
 #endif
 
   // checkpoints
