@@ -124,7 +124,42 @@ T exp_of(T x) {
 }
 
 /*
- * @brief unary elementwise operation: out = f(a)
+ * @brief whether a walk over every element of a layout is long enough to be
+ * worth sharing between threads, and has a first axis to share it along.
+ * Handing work to another core costs about as much as ten thousand elements
+ * of arithmetic.
+ */
+template <Layout layout>
+constexpr bool shared_walk() {
+  size_t count = 1;
+  for (size_t extent : layout.shape) {
+    count *= extent;
+  }
+
+  return layout.rank_v >= 2 && layout.shape[0] >= 2 &&
+      count >= (size_t{1} << 16);
+}
+
+/*
+ * @brief calls body(row) for every row of a (rows, n) layout, on several
+ * threads when the layout is large. body must write only its own row.
+ */
+template <Layout layout, typename F>
+void for_each_row(F&& body) {
+  static_assert(layout.rank_v == 2, "for_each_row: layout must be (rows, n)");
+
+  if constexpr (shared_walk<layout>()) {
+    parallel_for(layout.shape[0], body);
+  } else {
+    for (size_t row = 0; row < layout.shape[0]; ++row) {
+      body(row);
+    }
+  }
+}
+
+/*
+ * @brief unary elementwise operation: out = f(a), on several threads when
+ * the tensors are large
  */
 template <StaticTensor Out, StaticTensor A, typename F>
 void unary(Arena const& arena, Out out, A a, F f) {
@@ -132,8 +167,13 @@ void unary(Arena const& arena, Out out, A a, F f) {
       std::is_same_v<typename Out::element, typename A::element>,
       "unary: out and a must have the same element type");
 
-  for_each_element(
-      [&](auto& r, auto x) { r = f(x); }, view(arena, out), view(arena, a));
+  auto const each = [&](auto& r, auto x) { r = f(x); };
+
+  if constexpr (shared_walk<A::layout_v>()) {
+    parallel_for_each_element(each, view(arena, out), view(arena, a));
+  } else {
+    for_each_element(each, view(arena, out), view(arena, a));
+  }
 }
 
 /*
@@ -143,12 +183,25 @@ void unary(Arena const& arena, Out out, A a, F f) {
 template <StaticTensor Out, StaticTensor A, typename Da>
 void unary_backward(Arena const& arena, Out out, A a, Da da) {
   if constexpr (has_grad(A::location_v.reg)) {
-    for_each_element(
-        [&](auto& ga, auto g, auto x, auto y) { ga += g * da(x, y); },
-        grad_view(arena, a),
-        grad_view(arena, out),
-        view(arena, a),
-        view(arena, out));
+    auto const each = [&](auto& ga, auto g, auto x, auto y) {
+      ga += g * da(x, y);
+    };
+
+    if constexpr (shared_walk<A::layout_v>()) {
+      parallel_for_each_element(
+          each,
+          grad_view(arena, a),
+          grad_view(arena, out),
+          view(arena, a),
+          view(arena, out));
+    } else {
+      for_each_element(
+          each,
+          grad_view(arena, a),
+          grad_view(arena, out),
+          view(arena, a),
+          view(arena, out));
+    }
   }
 }
 
@@ -1058,10 +1111,9 @@ struct Kernel<LayerOp::Softmax> {
     auto const out_view = view(arena, out_tensor);
 
     auto const a_rows = rows(a_view), out_rows = rows(out_view);
-    size_t const outer = a_rows.layout_v.shape[0],
-                 inner = a_rows.layout_v.shape[1];
+    size_t const inner = a_rows.layout_v.shape[1];
 
-    for (size_t i = 0; i < outer; ++i) {
+    for_each_row<a_rows.layout_v>([&](size_t i) {
       auto const larger = [](T x, T y) { return x < y ? y : x; };
       T const global_max = reduce_lanes(
           a_rows, i, std::numeric_limits<T>::lowest(), larger, larger);
@@ -1077,7 +1129,7 @@ struct Kernel<LayerOp::Softmax> {
       for (size_t j = 0; j < inner; ++j) {
         out_rows(i, j) /= denom;
       }
-    }
+    });
   }
 
   // with y the output, a_grad += y * (g - sum over the row of g * y)
@@ -1097,10 +1149,9 @@ struct Kernel<LayerOp::Softmax> {
       auto const g_rows = rows(grad_view(arena, out_tensor));
       auto const a_grad_rows = rows(grad_view(arena, a_tensor));
 
-      size_t const outer = out_rows.layout_v.shape[0],
-                   inner = out_rows.layout_v.shape[1];
+      size_t const inner = out_rows.layout_v.shape[1];
 
-      for (size_t i = 0; i < outer; ++i) {
+      for_each_row<out_rows.layout_v>([&](size_t i) {
         T dot{};
 
         for (size_t j = 0; j < inner; ++j) {
@@ -1110,7 +1161,7 @@ struct Kernel<LayerOp::Softmax> {
         for (size_t j = 0; j < inner; ++j) {
           a_grad_rows(i, j) += out_rows(i, j) * (g_rows(i, j) - dot);
         }
-      }
+      });
     }
   }
 };
@@ -1147,18 +1198,20 @@ struct Kernel<LayerOp::CrossEntropy> {
   template <StaticTensor Out, StaticTensor A, StaticTensor B>
   static void forward(Arena const& arena, Out out, A a, B b) {
     using T = typename A::element;
-    constexpr auto targets_layout = B::layout_v;
 
     check_shapes<Out, A, B>();
 
     auto const logits = rows(view(arena, a));
-    auto const targets = view(arena, b);
+    auto const targets = rows(view(arena, b));
+    constexpr size_t count = logits.layout_v.shape[0];
+    constexpr size_t across = targets.layout_v.shape[1];
 
-    size_t r = 0;
-    T total{};
+    // each row's loss is kept and the rows are added up in order afterwards,
+    // so the total does not depend on how the rows were shared out
+    std::array<T, count> losses;
 
-    for_each_index<targets_layout>([&](auto... i) {
-      auto const target = static_cast<size_t>(targets(i...));
+    for_each_row<logits.layout_v>([&](size_t r) {
+      auto const target = static_cast<size_t>(targets(r / across, r % across));
       assert(
           target < logits.layout_v.shape[1] &&
           "cross_entropy: target out of range");
@@ -1172,10 +1225,13 @@ struct Kernel<LayerOp::CrossEntropy> {
           T{},
           [largest](T acc, T x) { return acc + exp_of(x - largest); },
           std::plus<>{});
-      total += std::log(sum) + largest - logits(r, target);
-
-      r++;
+      losses[r] = std::log(sum) + largest - logits(r, target);
     });
+
+    T total{};
+    for (T loss : losses) {
+      total += loss;
+    }
 
     view(arena, out)() = total / static_cast<T>(logits.layout_v.shape[0]);
   }
@@ -1184,22 +1240,22 @@ struct Kernel<LayerOp::CrossEntropy> {
   template <StaticTensor Out, StaticTensor A, StaticTensor B>
   static void backward(Arena const& arena, Out out, A a, B b) {
     using T = typename A::element;
-    constexpr auto targets_layout = B::layout_v;
 
     check_shapes<Out, A, B>();
 
     if constexpr (has_grad(A::location_v.reg)) {
       auto const logits = rows(view(arena, a));
       auto const logits_grad = rows(grad_view(arena, a));
-      auto const targets = view(arena, b);
+      auto const targets = rows(view(arena, b));
 
       size_t const classes = logits.layout_v.shape[1];
+      constexpr size_t across = targets.layout_v.shape[1];
       T const scale =
           grad_view(arena, out)() / static_cast<T>(logits.layout_v.shape[0]);
-      size_t r = 0;
 
-      for_each_index<targets_layout>([&](auto... i) {
-        auto const target = static_cast<size_t>(targets(i...));
+      for_each_row<logits.layout_v>([&](size_t r) {
+        auto const target =
+            static_cast<size_t>(targets(r / across, r % across));
         assert(target < classes && "cross_entropy: target out of range");
 
         auto const larger = [](T x, T y) { return x < y ? y : x; };
@@ -1217,8 +1273,6 @@ struct Kernel<LayerOp::CrossEntropy> {
           logits_grad(r, c) += share * exp_of(logits(r, c) - largest);
         }
         logits_grad(r, target) -= scale;
-
-        r++;
       });
     }
   }

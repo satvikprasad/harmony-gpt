@@ -458,6 +458,22 @@ void parallel_for_each_block(F&& f, V first, Vs... rest) {
   });
 }
 
+/*
+ * @brief for_each_element with the first axis split across threads. f must
+ * not write, at one index of the first axis, memory that it reads or writes
+ * at another.
+ */
+template <typename F, typename V, typename... Vs>
+void parallel_for_each_element(F&& f, V first, Vs... rest) {
+  static_assert(
+      ((V::layout_v.shape == Vs::layout_v.shape) && ...),
+      "parallel_for_each_element: views must have the same shape");
+
+  parallel_for(V::layout_v.shape[0], [&](size_t i) {
+    for_each_element(f, at_first(first, i), at_first(rest, i)...);
+  });
+}
+
 // for_each_block one axis short: a block is one line of each view
 template <typename F, typename V, typename... Vs>
 void for_each_line(F&& f, V first, Vs... rest) {

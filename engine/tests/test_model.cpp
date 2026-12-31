@@ -1730,6 +1730,143 @@ int main(int argc, char** argv) {
           near(loss_grad[2], -0.1673795f) && near(loss_grad[3], -0.4549847f) &&
           near(loss_grad[4], 0.1223643f) && near(loss_grad[5], 0.3326205f),
       "cross entropy backward is the probabilities minus the one-hot target");
+
+  // tensors large enough to be shared out between threads: 64 rows of 1,100
+  constexpr size_t wide_rows = 64;
+  constexpr size_t wide_n = 1100;
+  constexpr size_t wide_count = wide_rows * wide_n;
+  using Shared = Tensor<
+      float,
+      Layout<2>{{wide_rows, wide_n}, {wide_n, 1}},
+      Location{Region::Actvt, 0}>;
+  using SharedOut = Tensor<
+      float,
+      Layout<2>{{wide_rows, wide_n}, {wide_n, 1}},
+      Location{Region::Actvt, wide_count * sizeof(float)}>;
+  using SharedTargets =
+      Tensor<int32_t, Layout<1>{{wide_rows}, {1}}, Location{Region::Inp, 0}>;
+  using SharedLoss = Tensor<
+      float,
+      Layout<0>{},
+      Location{Region::Actvt, 2 * wide_count * sizeof(float)}>;
+
+  static float wide_actvt[2 * wide_count + 16];
+  static float wide_grad[2 * wide_count + 16];
+  int32_t wide_targets[wide_rows];
+  uint32_t wide_state = 7;
+  for (size_t i = 0; i < wide_count; ++i) {
+    wide_state = wide_state * 1664525u + 1013904223u;
+    wide_actvt[i] =
+        6.0f * (static_cast<float>(wide_state >> 8) / 8388608.0f - 1.0f);
+    wide_grad[i] = 0.0f;
+    wide_grad[wide_count + i] = static_cast<float>(i % 7) - 3.0f;
+  }
+  for (size_t r = 0; r < wide_rows; ++r) {
+    wide_targets[r] = static_cast<int32_t>((r * 37) % wide_n);
+  }
+  Arena wide_arena{};
+  wide_arena.regions[static_cast<size_t>(Region::Actvt)] = wide_actvt;
+  wide_arena.regions[static_cast<size_t>(Region::Inp)] = wide_targets;
+  wide_arena.grads[static_cast<size_t>(Region::Actvt)] = wide_grad;
+  float const* const wide_out = wide_actvt + wide_count;
+
+  auto const cdf = [](double x) {
+    return 0.5 * (1.0 + std::erf(x / std::numbers::sqrt2));
+  };
+  auto const close = [](double got, double want) {
+    return std::abs(got - want) < 1e-5;
+  };
+
+  forward<LayerOp::Gelu>(wide_arena, SharedOut{}, Shared{});
+  backward<LayerOp::Gelu>(wide_arena, SharedOut{}, Shared{});
+  bool wide_gelu = true;
+  for (size_t i = 0; i < wide_count; ++i) {
+    double const x = static_cast<double>(wide_actvt[i]);
+    double const g = static_cast<double>(wide_grad[wide_count + i]);
+    double const slope = cdf(x) +
+        x * std::exp(-0.5 * x * x) * std::numbers::inv_sqrtpi /
+            std::numbers::sqrt2;
+    wide_gelu = wide_gelu &&
+        close(static_cast<double>(wide_out[i]), x * cdf(x)) &&
+        close(static_cast<double>(wide_grad[i]), g * slope);
+  }
+  check(wide_gelu, "gelu shared out between threads matches the library");
+
+  for (size_t i = 0; i < wide_count; ++i) {
+    wide_grad[i] = 0.0f;
+  }
+  forward<LayerOp::Softmax>(wide_arena, SharedOut{}, Shared{});
+  backward<LayerOp::Softmax>(wide_arena, SharedOut{}, Shared{});
+  bool wide_softmax = true;
+  for (size_t r = 0; r < wide_rows; ++r) {
+    double largest = -1e30;
+    double sum = 0.0;
+    double dot = 0.0;
+    for (size_t c = 0; c < wide_n; ++c) {
+      largest =
+          std::max(largest, static_cast<double>(wide_actvt[r * wide_n + c]));
+    }
+    for (size_t c = 0; c < wide_n; ++c) {
+      sum +=
+          std::exp(static_cast<double>(wide_actvt[r * wide_n + c]) - largest);
+    }
+    for (size_t c = 0; c < wide_n; ++c) {
+      size_t const i = r * wide_n + c;
+      dot += static_cast<double>(wide_grad[wide_count + i]) *
+          std::exp(static_cast<double>(wide_actvt[i]) - largest) / sum;
+    }
+    for (size_t c = 0; c < wide_n; ++c) {
+      size_t const i = r * wide_n + c;
+      double const y =
+          std::exp(static_cast<double>(wide_actvt[i]) - largest) / sum;
+      wide_softmax = wide_softmax &&
+          close(static_cast<double>(wide_out[i]), y) &&
+          close(static_cast<double>(wide_grad[i]),
+                y * (static_cast<double>(wide_grad[wide_count + i]) - dot));
+    }
+  }
+  check(wide_softmax, "softmax shared out between threads matches the library");
+
+  for (size_t i = 0; i < wide_count; ++i) {
+    wide_grad[i] = 0.0f;
+  }
+  wide_grad[2 * wide_count] = 1.0f;
+  forward<LayerOp::CrossEntropy>(
+      wide_arena, SharedLoss{}, Shared{}, SharedTargets{});
+  backward<LayerOp::CrossEntropy>(
+      wide_arena, SharedLoss{}, Shared{}, SharedTargets{});
+  double wide_loss = 0.0;
+  bool wide_entropy = true;
+  for (size_t r = 0; r < wide_rows; ++r) {
+    double largest = -1e30;
+    double sum = 0.0;
+    for (size_t c = 0; c < wide_n; ++c) {
+      largest =
+          std::max(largest, static_cast<double>(wide_actvt[r * wide_n + c]));
+    }
+    for (size_t c = 0; c < wide_n; ++c) {
+      sum +=
+          std::exp(static_cast<double>(wide_actvt[r * wide_n + c]) - largest);
+    }
+    size_t const target = static_cast<size_t>(wide_targets[r]);
+    wide_loss += std::log(sum) + largest -
+        static_cast<double>(wide_actvt[r * wide_n + target]);
+    for (size_t c = 0; c < wide_n; ++c) {
+      size_t const i = r * wide_n + c;
+      double const p =
+          std::exp(static_cast<double>(wide_actvt[i]) - largest) / sum;
+      wide_entropy = wide_entropy &&
+          std::abs(
+              static_cast<double>(wide_grad[i]) -
+              (p - (c == target ? 1.0 : 0.0)) / wide_rows) < 1e-7;
+    }
+  }
+  check(
+      wide_entropy &&
+          close(
+              static_cast<double>(wide_actvt[2 * wide_count]),
+              wide_loss / wide_rows),
+      "cross entropy shared out between threads matches the library");
 #endif
 
   float cube_data[24]{};
