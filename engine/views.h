@@ -318,22 +318,76 @@ void for_each_element(F&& f, V first, Vs... rest) {
       [&](auto... i) { f(first(i...), rest(i...)...); });
 }
 
-// the layout of a tensor's last axis alone: one line of it
-template <Layout layout>
-constexpr Layout<1> line_layout() {
-  static_assert(layout.rank_v >= 1, "line_layout: needs an axis");
+/*
+ * @brief divides one axis into blocks: the axis becomes two, a block index
+ * followed by an index within the block. An axis of length n and stride s
+ * split by r becomes (n / r, r) with strides (r * s, s). Nothing is copied.
+ *
+ * @tparam Axis the axis to divide; its length must be a multiple of Size
+ * @tparam Size the length of a block
+ */
+template <Layout layout, size_t Axis, size_t Size>
+constexpr Layout<layout.rank_v + 1> split_layout() {
+  static_assert(Axis < layout.rank_v, "split_layout: no such axis");
+  static_assert(
+      Size > 0 && layout.shape[Axis] % Size == 0,
+      "split_layout: the axis must divide into whole blocks");
 
-  return {
-      .shape = {layout.shape[layout.rank_v - 1]},
-      .stride = {layout.stride[layout.rank_v - 1]},
-  };
+  Layout<layout.rank_v + 1> out{};
+  for (size_t k = 0; k < layout.rank_v; ++k) {
+    size_t const to = k <= Axis ? k : k + 1;
+    out.shape[to] = layout.shape[k];
+    out.stride[to] = layout.stride[k];
+  }
+
+  out.shape[Axis] = layout.shape[Axis] / Size;
+  out.stride[Axis] = layout.stride[Axis] * Size;
+  out.shape[Axis + 1] = Size;
+  out.stride[Axis + 1] = layout.stride[Axis];
+
+  return out;
 }
 
-// every axis but the last
-template <Layout layout>
-constexpr Layout<layout.rank_v - 1> leading_layout() {
-  Layout<layout.rank_v - 1> out{};
-  for (size_t k = 0; k + 1 < layout.rank_v; ++k) {
+template <size_t Axis, size_t Size, typename T, Layout layout>
+View<T, split_layout<layout, Axis, Size>()> split(View<T, layout> view) {
+  return {view.ptr};
+}
+
+/*
+ * @brief a part of a view: the same strides and a smaller shape, starting
+ * at `origin`. The caller keeps the window inside the view.
+ */
+template <auto shape, typename T, Layout layout>
+View<T, Layout<layout.rank_v>{shape, layout.stride}> window(
+    View<T, layout> view,
+    std::array<size_t, layout.rank_v> origin = {}) {
+  size_t offset = 0;
+  for (size_t k = 0; k < layout.rank_v; ++k) {
+    offset += origin[k] * layout.stride[k];
+  }
+
+  return {view.ptr + offset};
+}
+
+// the last Count axes of a layout
+template <Layout layout, size_t Count>
+constexpr Layout<Count> trailing_layout() {
+  static_assert(Count <= layout.rank_v, "trailing_layout: too many axes");
+
+  Layout<Count> out{};
+  for (size_t k = 0; k < Count; ++k) {
+    out.shape[k] = layout.shape[layout.rank_v - Count + k];
+    out.stride[k] = layout.stride[layout.rank_v - Count + k];
+  }
+
+  return out;
+}
+
+// every axis but the last Count
+template <Layout layout, size_t Count = 1>
+constexpr Layout<layout.rank_v - Count> leading_layout() {
+  Layout<layout.rank_v - Count> out{};
+  for (size_t k = 0; k + Count < layout.rank_v; ++k) {
     out.shape[k] = layout.shape[k];
     out.stride[k] = layout.stride[k];
   }
@@ -342,27 +396,41 @@ constexpr Layout<layout.rank_v - 1> leading_layout() {
 }
 
 /*
- * @brief walks several views together one line at a time: calls
- * f(line of first, line of each of the rest) for every index of the leading
- * axes, where a line is the view's last axis at that index, as a rank-1
- * view with that axis's stride.
+ * @brief walks several views together, stopping Count axes short: calls
+ * f(block of first, block of each of the rest) for every index of the
+ * leading axes, where a block is the view's last Count axes at that index,
+ * as a view with those axes' shape and strides.
  *
- * The inner loop is left to f, which can see from each line's stride
- * whether that view moves along it (1), stays put (0) or jumps.
+ * The inner Count loops are left to f. It sees every element of a block at
+ * once, and from the strides in each block's type how that view moves along
+ * each axis: 1 in order, 0 not at all.
  */
-template <typename F, typename V, typename... Vs>
-void for_each_line(F&& f, V first, Vs... rest) {
+template <size_t Count, typename F, typename V, typename... Vs>
+void for_each_block(F&& f, V first, Vs... rest) {
   static_assert(
       ((V::layout_v.shape == Vs::layout_v.shape) && ...),
-      "for_each_line: views must have the same shape");
+      "for_each_block: views must have the same shape");
 
-  auto const line = []<typename T, Layout layout>(
-                        View<T, layout> v, auto... i) {
-    return View<T, line_layout<layout>()>{&v(i..., 0)};
+  auto const block = []<typename T, Layout layout>(
+                         View<T, layout> v, auto... i) {
+    std::array<size_t, sizeof...(i)> const at{static_cast<size_t>(i)...};
+
+    size_t offset = 0;
+    for (size_t k = 0; k < at.size(); ++k) {
+      offset += at[k] * layout.stride[k];
+    }
+
+    return View<T, trailing_layout<layout, Count>()>{v.ptr + offset};
   };
 
-  for_each_index<leading_layout<V::layout_v>()>(
-      [&](auto... i) { f(line(first, i...), line(rest, i...)...); });
+  for_each_index<leading_layout<V::layout_v, Count>()>(
+      [&](auto... i) { f(block(first, i...), block(rest, i...)...); });
+}
+
+// for_each_block one axis short: a block is one line of each view
+template <typename F, typename V, typename... Vs>
+void for_each_line(F&& f, V first, Vs... rest) {
+  for_each_block<1>(f, first, rest...);
 }
 
 } // namespace harmony

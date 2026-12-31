@@ -866,6 +866,23 @@ static_assert(
     std::array<size_t, 4>{0, 2, 1, 3});
 #endif
 
+// an axis of 12 with stride 5, in blocks of 4: three blocks 20 apart
+static_assert(same_layout(
+    split_layout<Layout<2>{{3, 12}, {60, 5}}, 1, 4>(),
+    Layout<3>{{3, 3, 4}, {60, 20, 5}}));
+static_assert(
+    split_layout<Layout<3>{{8, 6, 2}, {12, 2, 1}}, 0, 2>().shape ==
+        std::array<size_t, 4>{4, 2, 6, 2} &&
+    split_layout<Layout<3>{{8, 6, 2}, {12, 2, 1}}, 0, 2>().stride ==
+        std::array<size_t, 4>{24, 12, 2, 1});
+static_assert(same_layout(
+    trailing_layout<Layout<4>{{2, 3, 4, 5}, {60, 20, 5, 1}}, 3>(),
+    Layout<3>{{3, 4, 5}, {20, 5, 1}}));
+static_assert(
+    leading_layout<Layout<4>{{2, 3, 4, 5}, {60, 20, 5, 1}}, 2>().shape ==
+        std::array<size_t, 2>{2, 3} &&
+    leading_layout<Layout<4>{{2, 3, 4, 5}, {60, 20, 5, 1}}, 2>().stride ==
+        std::array<size_t, 2>{60, 20});
 static_assert(!folds_to_matrices<Layout<1>{{5}, {1}}>());
 static_assert(!folds_to_matrices<Layout<4>{{2, 3, 4, 5}, {0, 20, 5, 1}}>());
 
@@ -1669,6 +1686,55 @@ int main(int argc, char** argv) {
           turned_cube(3, 1, 2) == 23.0f && turned_cube(1, 0, 2) == 9.0f &&
           turned_cube(0, 1, 0) == 12.0f,
       "permuted reads a view with its axes in a new order");
+
+  // blocks: dividing an axis, taking a window, and stopping axes short
+  float sheet_data[24]{};
+  for (size_t k = 0; k < 24; ++k) {
+    sheet_data[k] = static_cast<float>(k);
+  }
+  View<float, Layout<2>{{4, 6}, {6, 1}}> const sheet24{sheet_data};
+  auto const in_pairs = split<1, 2>(sheet24);
+  check(
+      in_pairs.layout_v.shape == std::array<size_t, 3>{4, 3, 2} &&
+          in_pairs(1, 2, 1) == 11.0f && in_pairs(3, 0, 0) == 18.0f,
+      "split reads an axis as blocks and places within a block");
+
+  auto const corner = window<std::array<size_t, 2>{2, 3}>(sheet24, {2, 3});
+  check(
+      corner(0, 0) == 15.0f && corner(1, 2) == 23.0f,
+      "a window is a part of a view starting at an origin");
+
+  float block_sums[4]{};
+  size_t blocks_seen = 0;
+  for_each_block<2>(
+      [&](auto block) {
+        for (size_t r = 0; r < 2; ++r) {
+          for (size_t c = 0; c < 3; ++c) {
+            block_sums[blocks_seen] += block(r, c);
+          }
+        }
+        ++blocks_seen;
+      },
+      permuted<std::array<size_t, 4>{0, 2, 1, 3}>(
+          split<2, 3>(split<0, 2>(sheet24))));
+  check(
+      blocks_seen == 4 && block_sums[0] == 24.0f && block_sums[1] == 42.0f &&
+          block_sums[2] == 96.0f && block_sums[3] == 114.0f,
+      "for_each_block hands over one tile at a time");
+
+  float row_totals[4]{};
+  size_t rows_seen = 0;
+  for_each_line(
+      [&](auto line) {
+        for (size_t c = 0; c < 6; ++c) {
+          row_totals[rows_seen] += line(c);
+        }
+        ++rows_seen;
+      },
+      sheet24);
+  check(
+      rows_seen == 4 && row_totals[0] == 15.0f && row_totals[3] == 123.0f,
+      "for_each_line hands over one row at a time");
 
 #if defined(HARMONY_BACKEND_CPU)
   // lines: the last axis of each view, with its own stride
