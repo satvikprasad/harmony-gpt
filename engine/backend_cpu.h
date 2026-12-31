@@ -5,6 +5,7 @@
 #include <cmath>
 #include <concepts>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <limits>
 #include <numbers>
@@ -143,54 +144,161 @@ constexpr Layout<out_layout.rank_v> batched_layout() {
 }
 
 /*
- * @brief c += a * b along one line of each. A line's stride says how it
- * takes part: 1 moves through memory in order, 0 stays on one value.
+ * @brief c += a * b over one tile of a matrix product, for views over
+ * (p, row, column): the whole summed index, then a small block of c.
+ * c does not move along p, a has no column and b has no row.
  *
- * If c stays put, the line is a sum into one element. It is kept in separate
- * lanes, because one running sum must be added in order, which stops the
- * compiler using vector registers. If a or b stays put, it is a single
- * number scaling the other.
+ * The block of c is held in local sums for the whole walk over p and written
+ * back once. Each step reads one run of b and one number of a per row, and
+ * every number read is used once for each row or column of the block.
  */
-template <typename T, Layout c_line, Layout a_line, Layout b_line>
-void add_products(View<T, c_line> c, View<T, a_line> a, View<T, b_line> b) {
-  constexpr size_t n = c_line.shape[0];
+template <typename T, Layout c_tile, Layout a_tile, Layout b_tile>
+void add_scaled_tile(View<T, c_tile> c, View<T, a_tile> a, View<T, b_tile> b) {
+  constexpr size_t k = c_tile.shape[0];
+  constexpr size_t rows = c_tile.shape[1];
+  constexpr size_t columns = c_tile.shape[2];
 
-  if constexpr (c_line.stride[0] == 0) {
-    // output stationary, use 16 lanes to make full use of an M4 core
-    constexpr size_t lanes = 16;
-    T sums[lanes]{};
-    size_t z = 0;
-    for (; z + lanes <= n; z += lanes) {
-      for (size_t l = 0; l < lanes; ++l) {
-        sums[l] += a(z + l) * b(z + l);
+  T sums[rows][columns];
+  for (size_t r = 0; r < rows; ++r) {
+    for (size_t j = 0; j < columns; ++j) {
+      sums[r][j] = c(0, r, j);
+    }
+  }
+
+  for (size_t p = 0; p < k; ++p) {
+    for (size_t r = 0; r < rows; ++r) {
+      T const scale = a(p, r, 0);
+      for (size_t j = 0; j < columns; ++j) {
+        sums[r][j] += scale * b(p, 0, j);
       }
     }
+  }
 
-    T sum{};
-    for (T const lane : sums) {
-      sum += lane;
+  for (size_t r = 0; r < rows; ++r) {
+    for (size_t j = 0; j < columns; ++j) {
+      c(0, r, j) = sums[r][j];
     }
-    for (; z < n; ++z) {
-      sum += a(z) * b(z);
+  }
+}
+
+// four values side by side in one register, with arithmetic on all at once
+template <typename T>
+using Lanes = T __attribute__((ext_vector_type(4)));
+
+/*
+ * @brief c += a * b over one tile of a matrix product, for views over
+ * (row, column, p): a small block of c, then the whole summed index, along
+ * which a and b are both read in order. Every element of the block is a dot
+ * product.
+ *
+ * Each dot product is summed four values at a time, so a block of 4 by 4
+ * keeps sixteen registers of sums going at once, which is as many
+ * multiply-adds as the core can have under way. A row of a and a row of b
+ * are each loaded once per step and used for four of the dot products.
+ */
+template <typename T, Layout c_tile, Layout a_tile, Layout b_tile>
+void add_dots_tile(View<T, c_tile> c, View<T, a_tile> a, View<T, b_tile> b) {
+  static_assert(
+      a_tile.stride[2] == 1 && b_tile.stride[2] == 1,
+      "add_dots_tile: a and b must be read in order along the summed index");
+
+  constexpr size_t rows = c_tile.shape[0];
+  constexpr size_t columns = c_tile.shape[1];
+  constexpr size_t k = c_tile.shape[2];
+  constexpr size_t width = 4;
+
+  auto const load = [](T const* from) {
+    Lanes<T> lanes;
+    std::memcpy(&lanes, from, sizeof lanes);
+    return lanes;
+  };
+
+  Lanes<T> sums[rows][columns]{};
+  size_t p = 0;
+  for (; p + width <= k; p += width) {
+    Lanes<T> from_a[rows];
+    Lanes<T> from_b[columns];
+    for (size_t r = 0; r < rows; ++r) {
+      from_a[r] = load(&a(r, 0, p));
+    }
+    for (size_t j = 0; j < columns; ++j) {
+      from_b[j] = load(&b(0, j, p));
     }
 
-    c(0) += sum;
-  } else if constexpr (a_line.stride[0] == 0) {
-    // input stationary
-    T const scale = a(0);
-    for (size_t z = 0; z < n; ++z) {
-      c(z) += scale * b(z);
+    for (size_t r = 0; r < rows; ++r) {
+      for (size_t j = 0; j < columns; ++j) {
+        sums[r][j] += from_a[r] * from_b[j];
+      }
     }
-  } else if constexpr (b_line.stride[0] == 0) {
-    T const scale = b(0);
-    for (size_t z = 0; z < n; ++z) {
-      c(z) += a(z) * scale;
+  }
+
+  for (size_t r = 0; r < rows; ++r) {
+    for (size_t j = 0; j < columns; ++j) {
+      T sum = sums[r][j][0] + sums[r][j][1] + sums[r][j][2] + sums[r][j][3];
+      for (size_t q = p; q < k; ++q) {
+        sum += a(r, 0, q) * b(0, j, q);
+      }
+
+      c(r, j, 0) += sum;
     }
-  } else {
-    // nothing is stationary
-    for (size_t z = 0; z < n; ++z) {
-      c(z) += a(z) * b(z);
-    }
+  }
+}
+
+// a stretch of one axis to walk in blocks: where it starts, how long it is,
+// and the length of a block, which divides it
+struct Span {
+  size_t from;
+  size_t count;
+  size_t tile;
+};
+
+/*
+ * @brief walks one part of views over (batch, i, p, j) by tiles of the
+ * output: `rows` of i by `columns` of j. Within the part, i and j are each
+ * divided into blocks, the blocks are moved to the outside, and the walk
+ * stops three axes short, leaving one tile to a kernel: the whole summed
+ * index and one block of c. An empty part is nothing to do.
+ *
+ * @tparam Inner the innermost axis of the walk: 3 when c moves along j, so
+ * a tile adds scaled runs of b into it, and 2 when c stays put along the
+ * summed index, so a tile is a block of dot products
+ */
+template <
+    size_t Inner,
+    Span rows,
+    Span columns,
+    typename C,
+    typename A,
+    typename B>
+void walk_tiles(C c, A a, B b) {
+  if constexpr (rows.count > 0 && columns.count > 0) {
+    using Axes = std::array<size_t, 4>;
+    using Blocked = std::array<size_t, 6>;
+    static constexpr Axes part{
+        C::layout_v.shape[0], rows.count, C::layout_v.shape[2], columns.count};
+    static constexpr Axes from{0, rows.from, 0, columns.from};
+
+    // (batch, i block, i, p, j block, j)
+    auto const blocked = [](auto v) {
+      return split<4, columns.tile>(split<1, rows.tile>(window<part>(v, from)));
+    };
+
+    // the blocks outside, then the three axes a kernel walks
+    static constexpr Blocked tiles = Inner == 3
+        ? Blocked{0, 1, 4, 3, 2, 5} // (p, i, j)
+        : Blocked{0, 1, 4, 2, 5, 3}; // (i, j, p)
+
+    for_each_block<3>(
+        [](auto c_tile, auto a_tile, auto b_tile) {
+          if constexpr (Inner == 3) {
+            add_scaled_tile(c_tile, a_tile, b_tile);
+          } else {
+            add_dots_tile(c_tile, a_tile, b_tile);
+          }
+        },
+        permuted<tiles>(blocked(c)),
+        permuted<tiles>(blocked(a)),
+        permuted<tiles>(blocked(b)));
   }
 }
 
@@ -275,13 +383,29 @@ void gemm(View<T, c_layout> c, View<T, a_layout> a, View<T, b_layout> b) {
   constexpr Axes order =
       walk_order<c_space.layout_v, a_space.layout_v, b_space.layout_v>();
 
-  for_each_line(
-      [](auto c_line, auto a_line, auto b_line) {
-        add_products(c_line, a_line, b_line);
-      },
-      permuted<order>(c_space),
-      permuted<order>(a_space),
-      permuted<order>(b_space));
+  // A tile is a block of c held in registers while the summed index passes
+  // through it: 4 rows of 16 when c moves along the innermost index, j, and
+  // 4 dot products by 4 when c stays put and the summed index is innermost.
+  // Where the rows or columns of c do not divide into whole tiles, the
+  // strips left along its bottom and right edges get narrower tiles.
+  constexpr size_t inner = order[3];
+  static_assert(
+      inner != 1,
+      "gemm: no tile is written for a product whose operands are both read "
+      "against their rows");
+
+  constexpr size_t tile_rows = 4;
+  constexpr size_t tile_columns = inner == 3 ? 16 : 4;
+  constexpr Span rows{0, n - n % tile_rows, tile_rows};
+  constexpr Span rows_left{rows.count, n % tile_rows, n % tile_rows};
+  constexpr Span columns{0, m - m % tile_columns, tile_columns};
+  constexpr Span columns_left{
+      columns.count, m % tile_columns, m % tile_columns};
+
+  walk_tiles<inner, rows, columns>(c_space, a_space, b_space);
+  walk_tiles<inner, rows, columns_left>(c_space, a_space, b_space);
+  walk_tiles<inner, rows_left, columns>(c_space, a_space, b_space);
+  walk_tiles<inner, rows_left, columns_left>(c_space, a_space, b_space);
 }
 } // namespace
 

@@ -10,6 +10,7 @@
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <vector>
 
 #include "execute.h"
 #include "memory.h"
@@ -1737,36 +1738,63 @@ int main(int argc, char** argv) {
       "for_each_line hands over one row at a time");
 
 #if defined(HARMONY_BACKEND_CPU)
-  // lines: the last axis of each view, with its own stride
-  float line_data[6]{1, 2, 3, 4, 5, 6};
-  float line_sums[2]{};
-  float scaled_rows[6]{};
-  constexpr Layout<2> two_by_three{{2, 3}, {3, 1}};
-  View<float, two_by_three> const whole{line_data};
+  // the tiled product against three plain loops, at sizes that leave strips
+  // of every kind, for operands as stored and for transposed views
+  constexpr size_t gn = 9;
+  constexpr size_t gk = 11;
+  constexpr size_t gm = 37;
+  static float ga[2 * gn * gk];
+  static float gb[2 * gk * gm];
+  static float gg[2 * gn * gm];
+  uint32_t gemm_state = 99;
+  for (auto* values : {&ga[0], &gb[0], &gg[0]}) {
+    size_t const count = values == ga ? 2 * gn * gk
+        : values == gb                ? 2 * gk * gm
+                                      : 2 * gn * gm;
+    for (size_t i = 0; i < count; ++i) {
+      gemm_state = gemm_state * 1664525u + 1013904223u;
+      values[i] = static_cast<float>(gemm_state >> 8) / 8388608.0f - 1.0f;
+    }
+  }
+  View<float, Layout<3>{{2, gn, gk}, {gn * gk, gk, 1}}> const a_stored{ga};
+  View<float, Layout<3>{{2, gk, gm}, {gk * gm, gm, 1}}> const b_stored{gb};
+  View<float, Layout<3>{{2, gn, gm}, {gn * gm, gm, 1}}> const g_stored{gg};
 
-  // one total per row: the output stays put along each line
-  for_each_line(
-      [](auto total, auto x, auto y) { add_products(total, x, y); },
-      broadcast_to<two_by_three>(
-          View<float, Layout<2>{{2, 1}, {1, 1}}>{line_sums}),
-      whole,
-      whole);
-  check(
-      line_sums[0] == 14.0f && line_sums[1] == 77.0f,
-      "a line whose output stays put is summed into one element");
+  auto const matches = [&](auto c_view, auto a_view, auto b_view) {
+    constexpr auto shape = c_view.layout_v.shape;
+    constexpr size_t inner_size = a_view.layout_v.shape[2];
+    std::vector<float> got(shape[0] * shape[1] * shape[2], 0.5f);
+    View<float, Layout<3>{shape, {shape[1] * shape[2], shape[2], 1}}> const out{
+        got.data()};
+    gemm(out, a_view, b_view);
 
-  // one scale per row: an input stays put along each line
-  float scales[2]{10, 100};
-  for_each_line(
-      [](auto out, auto scale, auto x) { add_products(out, scale, x); },
-      View<float, two_by_three>{scaled_rows},
-      broadcast_to<two_by_three>(
-          View<float, Layout<2>{{2, 1}, {1, 1}}>{scales}),
-      whole);
+    bool close = true;
+    for (size_t batch = 0; batch < shape[0]; ++batch) {
+      for (size_t i = 0; i < shape[1]; ++i) {
+        for (size_t j = 0; j < shape[2]; ++j) {
+          float want = 0.5f;
+          for (size_t q = 0; q < inner_size; ++q) {
+            want += a_view(batch, i, q) * b_view(batch, q, j);
+          }
+          float const miss = out(batch, i, j) - want;
+          close = close && miss < 1e-4f && miss > -1e-4f;
+        }
+      }
+    }
+    (void)c_view;
+
+    return close;
+  };
+
   check(
-      scaled_rows[0] == 10.0f && scaled_rows[2] == 30.0f &&
-          scaled_rows[3] == 400.0f && scaled_rows[5] == 600.0f,
-      "a line whose input stays put scales the other");
+      matches(g_stored, a_stored, b_stored),
+      "a tiled product with ragged edges matches three plain loops");
+  check(
+      matches(a_stored, g_stored, transposed(b_stored)),
+      "so does the gradient of a, a block of dot products");
+  check(
+      matches(b_stored, transposed(a_stored), g_stored),
+      "and the gradient of b, through a transposed view");
 #endif
 
   float square_data[6]{1, 2, 3, 4, 5, 6};
