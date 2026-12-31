@@ -88,7 +88,7 @@ def draw(plt, args, labels):
 
         held_steps, held_out = column(rows, "held_out_loss")
         if held_out:
-            plt.plot(held_steps, held_out, marker="o", label=f"{label}, held out")
+            plt.plot(held_steps, held_out, label=f"{label}, held out")
 
     if args.guess is not None:
         plt.axhline(args.guess, linestyle="--", color="gray", label="guessing")
@@ -142,6 +142,9 @@ def main():
     labels = args.labels or (
         ["loss"] if len(args.csv) == 1 else [path.stem for path in args.csv]
     )
+    if not args.labels and len(set(labels)) < len(labels):
+        # runs that all write loss.csv are told apart by their folders
+        labels = [path.resolve().parent.name for path in args.csv]
     if len(labels) != len(args.csv):
         parser.error("--labels needs one name per csv")
 
