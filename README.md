@@ -69,6 +69,38 @@ from what the model predicts. Each piece gets a folder with `all.wav` and one
 file per voice. It also prints how many tokens broke the format, the roughness
 of the pieces, and how the intervals between voices are spread.
 
+## Pretrained model
+
+![Training and held-out loss over 143,290 steps](docs/pretrain.png)
+
+The curve is two runs end to end: 100,000 steps at a peak learning rate of
+0.001, then 43,290 more from those weights at 0.0003, with the schedule and
+the optimiser's state started again.
+
+| | Held-out loss |
+|---|---|
+| uniform guess over 485 tokens | 6.184 |
+| after 2,000 steps | 1.428 |
+| after 10,000 steps | 1.235 |
+| best of the first run, at step 93,900 | 0.829 |
+| best of the second run, at step 35,000 | 0.832 |
+
+The second run did not improve on the first. Its training loss kept falling,
+from 0.845 to 0.818, while its held-out loss stayed between 0.83 and 0.86, so
+with 363 chorales the model had started to learn the training pieces
+themselves. The pretrained model is therefore the first run's weights at step
+93,900.
+
+Sixty-four pieces sampled from it contain no token that breaks the format.
+Their roughness per sounding pair is 0.204 against 0.202 for the training
+data, and the intervals between voices fall evenly across the octave, between
+7.3% and 9.1% in each band of 100 cents where an even spread is 8.3%. The
+model has learned rhythm and melody, and has no preference among intervals
+between voices, which is what the data was built to leave out.
+
+The weights are not kept in the repository. The commands under Pretrain
+reproduce them: `./build/harmony-gpt 100000 0.001 run`.
+
 ## Profile
 
 ```sh
