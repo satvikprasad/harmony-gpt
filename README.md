@@ -91,13 +91,6 @@ with 363 chorales the model had started to learn the training pieces
 themselves. The pretrained model is therefore the first run's weights at step
 93,900.
 
-Sixty-four pieces sampled from it contain no token that breaks the format.
-Their roughness per sounding pair is 0.204 against 0.202 for the training
-data, and the intervals between voices fall evenly across the octave, between
-7.3% and 9.1% in each band of 100 cents where an even spread is 8.3%. The
-model has learned rhythm and melody, and has no preference among intervals
-between voices, which is what the data was built to leave out.
-
 The weights are not kept in the repository. The commands under Pretrain
 reproduce them: `./build/harmony-gpt 100000 0.001 run`.
 
@@ -184,12 +177,6 @@ plateau, reaching a loss of 1.0 at step 66 where clipped gradient descent
 needed 499, and it trained without clipping at every learning rate tried, from
 0.001 to 0.03. It is less steady once it has converged, with the loss briefly
 rising to 1.0 around step 1,200. Both end at the same loss.
-
-The two learning rates differ because they scale different things: the
-gradient itself in gradient descent, and a gradient normalised to about 1 in
-AdamW. These results come from one seed per setting. The task can also be
-solved from positions alone, because the motif length is fixed, so it tests the
-training loop and not much of the model's capacity.
 
 ## Layout
 
