@@ -1507,6 +1507,47 @@ int main(int argc, char** argv) {
           near(unary_grad[2], -0.0833155f) && near(unary_grad[3], 1.0119457f),
       "gelu backward is the cdf plus x times the pdf");
 
+  // exp_of and the normal distribution against the library, in doubles
+  double exp_miss = 0.0;
+  for (float x = -86.9f; x < 87.9f; x += 0.0137f) {
+    double const want = std::exp(static_cast<double>(x));
+    exp_miss = std::max(
+        exp_miss,
+        std::abs(static_cast<double>(harmony::exp_of(x)) - want) / want);
+  }
+  check(
+      exp_miss < 3e-7 && harmony::exp_of(0.0f) == 1.0f &&
+          harmony::exp_of(-100.0f) == 0.0f &&
+          harmony::exp_of(-std::numeric_limits<float>::infinity()) == 0.0f &&
+          std::isinf(harmony::exp_of(100.0f)) &&
+          std::isnan(
+              harmony::exp_of(std::numeric_limits<float>::quiet_NaN())) &&
+          harmony::exp_of(0.5) == std::exp(0.5),
+      "exp_of matches the library to a few parts in ten million and is 0 "
+      "far below zero");
+
+  double cdf_miss = 0.0;
+  double pdf_miss = 0.0;
+  for (float x = -9.0f; x < 9.0f; x += 0.00173f) {
+    auto const got = Kernel<LayerOp::Gelu>::normal(x);
+    double const xd = static_cast<double>(x);
+    cdf_miss = std::max(
+        cdf_miss,
+        std::abs(
+            static_cast<double>(got.cdf) -
+            0.5 * (1.0 + std::erf(xd / std::numbers::sqrt2))));
+    pdf_miss = std::max(
+        pdf_miss,
+        std::abs(
+            static_cast<double>(got.pdf) -
+            std::exp(-0.5 * xd * xd) * std::numbers::inv_sqrtpi /
+                std::numbers::sqrt2));
+  }
+  check(
+      cdf_miss < 3e-7 && pdf_miss < 1e-7 &&
+          Kernel<LayerOp::Gelu>::normal(0.0f).cdf == 0.5f,
+      "the normal distribution and density match the library to 3e-7");
+
   // rope: three positions of width four
   using Turned = Tensor<
       float,

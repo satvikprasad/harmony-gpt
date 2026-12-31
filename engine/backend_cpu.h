@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <bit>
 #include <cassert>
 #include <cmath>
 #include <concepts>
@@ -39,6 +40,87 @@ T reduce(View<T, layout> v, size_t row, T init, F f) {
   }
 
   return init;
+}
+
+/*
+ * @brief reduce for a fold that may be taken in any order, such as a sum or a
+ * maximum. Sixteen folds run side by side, each over every sixteenth element,
+ * and are joined at the end, so the row is read several elements at a time.
+ *
+ * @param init must leave f and join unchanged: 0 for a sum
+ * @param f f(acc, x) folds one element into a running value
+ * @param join join(acc, acc) joins two running values
+ */
+template <typename T, Layout layout, typename F, typename Join>
+T reduce_lanes(View<T, layout> v, size_t row, T init, F f, Join join) {
+  static_assert(layout.rank_v == 2, "reduce_lanes: view must be (rows, n)");
+
+  constexpr size_t lanes = 16;
+  constexpr size_t n = layout.shape[1];
+
+  T acc[lanes];
+  for (T& a : acc) {
+    a = init;
+  }
+
+  size_t c = 0;
+  for (; c + lanes <= n; c += lanes) {
+    for (size_t lane = 0; lane < lanes; ++lane) {
+      acc[lane] = f(acc[lane], v(row, c + lane));
+    }
+  }
+  for (; c < n; ++c) {
+    acc[0] = f(acc[0], v(row, c));
+  }
+
+  T joined = acc[0];
+  for (size_t lane = 1; lane < lanes; ++lane) {
+    joined = join(joined, acc[lane]);
+  }
+
+  return joined;
+}
+
+/*
+ * @brief e^x. For a float it is plain arithmetic, with no branch and no call
+ * to the library, so a loop over it is compiled to work on several elements
+ * at once. It is within a few parts in ten million of the library, 0 below
+ * -87 and infinity above 88. Any other type goes to the library.
+ *
+ * x is n ln 2 + r with r no larger than half of ln 2, so e^x is 2^n e^r:
+ * e^r is a short polynomial, and 2^n is written into the exponent's bits.
+ */
+template <std::floating_point T>
+T exp_of(T x) {
+  if constexpr (!std::is_same_v<T, float>) {
+    return std::exp(x);
+  } else {
+    constexpr float lowest = -87.0f;
+    constexpr float highest = 88.0f;
+
+    float const clamped = std::fmin(std::fmax(x, lowest), highest);
+    float const whole = std::rint(clamped * std::numbers::log2e_v<float>);
+    int32_t const n = static_cast<int32_t>(whole);
+
+    // ln 2 in two parts, so that taking n of it away loses nothing
+    float const r = (clamped - whole * 0.693359375f) + whole * 2.12194440e-4f;
+
+    float tail = 1.9875691500e-4f;
+    tail = tail * r + 1.3981999507e-3f;
+    tail = tail * r + 8.3334519073e-3f;
+    tail = tail * r + 4.1665795894e-2f;
+    tail = tail * r + 1.6666665459e-1f;
+    tail = tail * r + 5.0000001201e-1f;
+
+    float const power =
+        std::bit_cast<float>(static_cast<uint32_t>(n + 127) << 23);
+    float const value = (tail * r * r + r + 1.0f) * power;
+
+    return x != x     ? x
+        : x < lowest  ? 0.0f
+        : x > highest ? std::numeric_limits<float>::infinity()
+                      : value;
+  }
 }
 
 /*
@@ -754,15 +836,51 @@ struct Kernel<LayerOp::Rsqrt> {
 template <>
 struct Kernel<LayerOp::Gelu> {
   template <std::floating_point T>
-  static T cdf(T x) {
-    return T(0.5) * (T{1} + std::erf(x / std::numbers::sqrt2_v<T>));
+  struct Normal {
+    T pdf;
+    T cdf;
+  };
+
+  /*
+   * @brief the standard normal's density and distribution at x.
+   *
+   * For a float both come from one exponential, with no call to the
+   * library. The chance of landing beyond |x| is a polynomial in
+   * 1 / (1 + p |x| / sqrt 2) times e^(-x^2 / 2), to within 1.5e-7
+   * (Abramowitz and Stegun, 7.1.26), and the distribution is that chance
+   * below 0 and what is left of 1 above it.
+   */
+  template <std::floating_point T>
+  static Normal<T> normal(T x) {
+    constexpr T inv_sqrt_2pi =
+        std::numbers::inv_sqrtpi_v<T> / std::numbers::sqrt2_v<T>;
+
+    if constexpr (!std::is_same_v<T, float>) {
+      return {
+          std::exp(T(-0.5) * x * x) * inv_sqrt_2pi,
+          T(0.5) * (T{1} + std::erf(x / std::numbers::sqrt2_v<T>))};
+    } else {
+      float const density = exp_of(-0.5f * x * x);
+      float const z = (x < 0.0f ? -x : x) / std::numbers::sqrt2_v<float>;
+      float const t = 1.0f / (1.0f + 0.3275911f * z);
+
+      float series = 1.061405429f;
+      series = series * t - 1.453152027f;
+      series = series * t + 1.421413741f;
+      series = series * t - 0.284496736f;
+      series = series * t + 0.254829592f;
+
+      float const beyond = 0.5f * series * t * density;
+
+      return {density * inv_sqrt_2pi, x < 0.0f ? beyond : 1.0f - beyond};
+    }
   }
 
   template <StaticTensor Out, StaticTensor A>
   static void forward(Arena const& arena, Out out, A a) {
     using T = typename A::element;
 
-    unary(arena, out, a, [](T x) { return x * cdf(x); });
+    unary(arena, out, a, [](T x) { return x * normal(x).cdf; });
   }
 
   // d/dx x cdf(x) = cdf(x) + x pdf(x)
@@ -771,10 +889,9 @@ struct Kernel<LayerOp::Gelu> {
     using T = typename A::element;
 
     unary_backward(arena, out, a, [](T x, T) {
-      T const pdf = std::exp(T(-0.5) * x * x) * std::numbers::inv_sqrtpi_v<T> /
-          std::numbers::sqrt2_v<T>;
+      Normal<T> const at = normal(x);
 
-      return cdf(x) + x * pdf;
+      return at.cdf + x * at.pdf;
     });
   }
 };
@@ -945,16 +1062,16 @@ struct Kernel<LayerOp::Softmax> {
                  inner = a_rows.layout_v.shape[1];
 
     for (size_t i = 0; i < outer; ++i) {
-      T const global_max =
-          reduce(a_rows, i, std::numeric_limits<T>::lowest(), [](T acc, T x) {
-            return std::max(acc, x);
-          });
+      auto const larger = [](T x, T y) { return x < y ? y : x; };
+      T const global_max = reduce_lanes(
+          a_rows, i, std::numeric_limits<T>::lowest(), larger, larger);
 
       for (size_t j = 0; j < inner; ++j) {
-        out_rows(i, j) = std::exp(a_rows(i, j) - global_max);
+        out_rows(i, j) = exp_of(a_rows(i, j) - global_max);
       }
 
-      T const denom = reduce(out_rows, i, T{}, std::plus<>{});
+      T const denom =
+          reduce_lanes(out_rows, i, T{}, std::plus<>{}, std::plus<>{});
 
       // divide by denominator
       for (size_t j = 0; j < inner; ++j) {
@@ -1046,13 +1163,15 @@ struct Kernel<LayerOp::CrossEntropy> {
           target < logits.layout_v.shape[1] &&
           "cross_entropy: target out of range");
 
-      T const largest =
-          reduce(logits, r, std::numeric_limits<T>::lowest(), [](T acc, T x) {
-            return std::max(acc, x);
-          });
-      T const sum = reduce(logits, r, T{}, [largest](T acc, T x) {
-        return acc + std::exp(x - largest);
-      });
+      auto const larger = [](T x, T y) { return x < y ? y : x; };
+      T const largest = reduce_lanes(
+          logits, r, std::numeric_limits<T>::lowest(), larger, larger);
+      T const sum = reduce_lanes(
+          logits,
+          r,
+          T{},
+          [largest](T acc, T x) { return acc + exp_of(x - largest); },
+          std::plus<>{});
       total += std::log(sum) + largest - logits(r, target);
 
       r++;
@@ -1083,18 +1202,21 @@ struct Kernel<LayerOp::CrossEntropy> {
         auto const target = static_cast<size_t>(targets(i...));
         assert(target < classes && "cross_entropy: target out of range");
 
-        T const largest =
-            reduce(logits, r, std::numeric_limits<T>::lowest(), [](T acc, T x) {
-              return std::max(acc, x);
-            });
-        T const sum = reduce(logits, r, T{}, [largest](T acc, T x) {
-          return acc + std::exp(x - largest);
-        });
+        auto const larger = [](T x, T y) { return x < y ? y : x; };
+        T const largest = reduce_lanes(
+            logits, r, std::numeric_limits<T>::lowest(), larger, larger);
+        T const sum = reduce_lanes(
+            logits,
+            r,
+            T{},
+            [largest](T acc, T x) { return acc + exp_of(x - largest); },
+            std::plus<>{});
 
+        T const share = scale / sum;
         for (size_t c = 0; c < classes; ++c) {
-          T const p = std::exp(logits(r, c) - largest) / sum;
-          logits_grad(r, c) += scale * (p - (c == target ? T{1} : T{}));
+          logits_grad(r, c) += share * exp_of(logits(r, c) - largest);
         }
+        logits_grad(r, target) -= scale;
 
         r++;
       });
