@@ -69,6 +69,26 @@ from what the model predicts. Each piece gets a folder with `all.wav` and one
 file per voice. It also prints how many tokens broke the format, the roughness
 of the pieces, and how the intervals between voices are spread.
 
+## Sweep
+
+```sh
+caffeinate -i ./build/harmony-gpt sweep
+uv run scripts/plot_loss.py sweep/*/loss.csv
+```
+
+`harmony-gpt sweep [steps] [sweep folder] [learning rates] [weight decays]
+[corpus file]` trains one model for every pairing of a learning rate with a
+weight decay, one after another. The defaults are 100,000 steps, the folder
+`sweep/`, the rates `0.0003,0.001,0.003` and the decays `0.01,0.1`: six runs
+of about half an hour each on an Apple M4. Every run starts from the same
+weights and sees the same batches, so the runs differ only in what is swept.
+
+Each run gets a folder such as `sweep/lr0.001-wd0.01/` with its own
+`loss.csv` and `weights.bin`, and a line in `sweep/results.csv` when it ends.
+The sweep ends with a table of the runs, lowest held-out loss first. Running
+the same command again skips the runs already in `results.csv`, so a sweep
+that was stopped carries on, and a list can be widened later.
+
 ## Pretrained model
 
 ![Training and held-out loss over 143,290 steps](docs/pretrain.png)
