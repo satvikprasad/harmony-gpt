@@ -12,6 +12,10 @@
 #include <numbers>
 #include <ranges>
 #include <type_traits>
+#if defined(HARMONY_SME)
+#include <arm_sme.h>
+#endif
+
 #include "backend.h"
 #include "tensor.h"
 #include "views.h"
@@ -379,6 +383,119 @@ void add_dots_tile(View<T, c_tile> c, View<T, a_tile> a, View<T, b_tile> b) {
   }
 }
 
+#if defined(HARMONY_SME)
+/*
+ * @brief c += a * b over one tile of a matrix product on the matrix unit,
+ * for views over (batch, p, row, column): everything c does not move along,
+ * then a block of c of up to 32 by 32. a is read in order along its rows
+ * and b along its columns.
+ *
+ * The block of c is held in the unit's four 16 by 16 tiles. Each step loads
+ * up to 32 numbers of a and 32 of b, and four instructions add every
+ * product of one with the other into the block: 1,024 multiply-adds. A
+ * block at an edge is the same code with shorter masks.
+ *
+ * The unit only works in its own mode, which costs something to enter and
+ * leave, so a tile takes the whole batch with it.
+ */
+template <Layout c_tile, Layout a_tile, Layout b_tile>
+__attribute__((target("sme"))) __arm_locally_streaming __arm_new("za") void add_outer_tile(
+    View<float, c_tile> c,
+    View<float, a_tile> a,
+    View<float, b_tile> b) {
+  constexpr size_t batches = c_tile.shape[0];
+  constexpr size_t k = c_tile.shape[1];
+  constexpr size_t rows = c_tile.shape[2];
+  constexpr size_t columns = c_tile.shape[3];
+  constexpr size_t side = 16;
+
+  static_assert(
+      rows <= 2 * side && columns <= 2 * side,
+      "add_outer_tile: a block is at most 32 by 32");
+  static_assert(
+      c_tile.stride[0] == 0 && c_tile.stride[1] == 0 && c_tile.stride[3] == 1,
+      "add_outer_tile: c must stay put along the batch and the summed index "
+      "and be read in order along its columns");
+  static_assert(
+      a_tile.stride[2] == 1 && b_tile.stride[3] == 1,
+      "add_outer_tile: a must be read in order along its rows and b along "
+      "its columns");
+
+  svbool_t const top = svwhilelt_b32_u64(0, rows);
+  svbool_t const bottom = svwhilelt_b32_u64(side, rows);
+  svbool_t const left = svwhilelt_b32_u64(0, columns);
+  svbool_t const right = svwhilelt_b32_u64(side, columns);
+
+  for (size_t r = 0; r < rows && r < side; ++r) {
+    float const* const row = c.ptr + r * c_tile.stride[2];
+    svld1_hor_za32(0, static_cast<uint32_t>(r), left, row);
+    svld1_hor_za32(1, static_cast<uint32_t>(r), right, row + side);
+  }
+  for (size_t r = side; r < rows; ++r) {
+    float const* const row = c.ptr + r * c_tile.stride[2];
+    svld1_hor_za32(2, static_cast<uint32_t>(r - side), left, row);
+    svld1_hor_za32(3, static_cast<uint32_t>(r - side), right, row + side);
+  }
+
+  for (size_t batch = 0; batch < batches; ++batch) {
+    float const* from_a = a.ptr + batch * a_tile.stride[0];
+    float const* from_b = b.ptr + batch * b_tile.stride[0];
+
+    for (size_t p = 0; p < k; ++p) {
+      svfloat32_t const a_top = svld1_f32(top, from_a);
+      svfloat32_t const a_bottom = svld1_f32(bottom, from_a + side);
+      svfloat32_t const b_left = svld1_f32(left, from_b);
+      svfloat32_t const b_right = svld1_f32(right, from_b + side);
+
+      svmopa_za32_f32_m(0, top, left, a_top, b_left);
+      svmopa_za32_f32_m(1, top, right, a_top, b_right);
+      svmopa_za32_f32_m(2, bottom, left, a_bottom, b_left);
+      svmopa_za32_f32_m(3, bottom, right, a_bottom, b_right);
+
+      from_a += a_tile.stride[1];
+      from_b += b_tile.stride[1];
+    }
+  }
+
+  for (size_t r = 0; r < rows && r < side; ++r) {
+    float* const row = c.ptr + r * c_tile.stride[2];
+    svst1_hor_za32(0, static_cast<uint32_t>(r), left, row);
+    svst1_hor_za32(1, static_cast<uint32_t>(r), right, row + side);
+  }
+  for (size_t r = side; r < rows; ++r) {
+    float* const row = c.ptr + r * c_tile.stride[2];
+    svst1_hor_za32(2, static_cast<uint32_t>(r - side), left, row);
+    svst1_hor_za32(3, static_cast<uint32_t>(r - side), right, row + side);
+  }
+}
+#endif
+
+// what a tile of a matrix product is: a block of c that scaled runs of b
+// are added into, a block of dot products, or a block held in the matrix unit
+enum class Tile { Scaled, Dots, Outer };
+
+/*
+ * @brief whether a product over (batch, i, p, j) can be walked by tiles held
+ * in the matrix unit: the build has the unit, the output is one matrix that
+ * the whole batch adds into, as a weight's gradient is, all three views are
+ * read in order within a tile, and there is enough work to be worth entering
+ * the unit's mode.
+ */
+template <typename T, Layout c, Layout a, Layout b>
+constexpr bool outer_tile_fits() {
+#if defined(HARMONY_SME)
+  size_t products = 1;
+  for (size_t extent : c.shape) {
+    products *= extent;
+  }
+
+  return std::is_same_v<T, float> && c.stride[0] == 0 && c.stride[3] == 1 &&
+      a.stride[1] == 1 && b.stride[3] == 1 && products >= (size_t{1} << 16);
+#else
+  return false;
+#endif
+}
+
 // a stretch of one axis to walk in blocks: where it starts, how long it is,
 // and the length of a block, which divides it
 struct Span {
@@ -394,12 +511,13 @@ struct Span {
  * stops three axes short, leaving one tile to a kernel: the whole summed
  * index and one block of c. An empty part is nothing to do.
  *
- * @tparam Inner the innermost axis of the walk: 3 when c moves along j, so
- * a tile adds scaled runs of b into it, and 2 when c stays put along the
- * summed index, so a tile is a block of dot products
+ * @tparam kind what a tile is. Scaled: c moves along j, so a tile adds
+ * scaled runs of b into it. Dots: c stays put along the summed index, so a
+ * tile is a block of dot products. Outer: the tile is held in the matrix
+ * unit and takes the batch with it, which c does not move along either.
  */
 template <
-    size_t Inner,
+    Tile kind,
     Span rows,
     Span columns,
     typename C,
@@ -418,35 +536,42 @@ void walk_tiles(C c, A a, B b) {
       return split<4, columns.tile>(split<1, rows.tile>(window<part>(v, from)));
     };
 
-    // the blocks outside, rows of tiles first, then the three axes a
-    // kernel walks: (i block, batch, j block, ...)
-    static constexpr Blocked tiles = Inner == 3
+    // the blocks outside, rows of tiles first, then the axes a kernel walks
+    static constexpr Blocked tiles = kind == Tile::Scaled
         ? Blocked{1, 0, 4, 3, 2, 5} // (p, i, j)
-        : Blocked{1, 0, 4, 2, 5, 3}; // (i, j, p)
+        : kind == Tile::Dots ? Blocked{1, 0, 4, 2, 5, 3} // (i, j, p)
+                             : Blocked{1, 4, 0, 3, 2, 5}; // (batch, p, i, j)
+    constexpr size_t walked = kind == Tile::Outer ? 4 : 3;
 
     auto const kernel = [](auto c_tile, auto a_tile, auto b_tile) {
-      if constexpr (Inner == 3) {
+      if constexpr (kind == Tile::Scaled) {
         add_scaled_tile(c_tile, a_tile, b_tile);
-      } else {
+      } else if constexpr (kind == Tile::Dots) {
         add_dots_tile(c_tile, a_tile, b_tile);
+      } else {
+#if defined(HARMONY_SME)
+        add_outer_tile(c_tile, a_tile, b_tile);
+#endif
       }
     };
 
     // Rows of tiles are shared out between threads. Two rows of tiles
     // never write the same element of c, even when c is one matrix shared
     // by a batch, so the threads cannot collide. A small product stays on
-    // one thread: handing it out would cost more than it saves.
+    // one thread: handing it out would cost more than it saves. So do tiles
+    // in the matrix unit: the cores share one unit, and four threads
+    // waiting on it measured slower than one.
     constexpr size_t products = part[0] * part[1] * part[2] * part[3];
     constexpr size_t worth_sharing = size_t{1} << 20;
 
-    if constexpr (products >= worth_sharing) {
-      parallel_for_each_block<3>(
+    if constexpr (kind != Tile::Outer && products >= worth_sharing) {
+      parallel_for_each_block<walked>(
           kernel,
           permuted<tiles>(blocked(c)),
           permuted<tiles>(blocked(a)),
           permuted<tiles>(blocked(b)));
     } else {
-      for_each_block<3>(
+      for_each_block<walked>(
           kernel,
           permuted<tiles>(blocked(c)),
           permuted<tiles>(blocked(a)),
@@ -539,26 +664,34 @@ void gemm(View<T, c_layout> c, View<T, a_layout> a, View<T, b_layout> b) {
   // A tile is a block of c held in registers while the summed index passes
   // through it: 4 rows of 16 when c moves along the innermost index, j, and
   // 4 dot products by 4 when c stays put and the summed index is innermost.
+  // A product that fits the matrix unit gets blocks of 32 by 32 there.
   // Where the rows or columns of c do not divide into whole tiles, the
   // strips left along its bottom and right edges get narrower tiles.
   constexpr size_t inner = order[3];
+  constexpr Tile kind =
+      outer_tile_fits<T, c_space.layout_v, a_space.layout_v, b_space.layout_v>()
+      ? Tile::Outer
+      : inner == 3 ? Tile::Scaled
+                   : Tile::Dots;
   static_assert(
-      inner != 1,
+      kind == Tile::Outer || inner != 1,
       "gemm: no tile is written for a product whose operands are both read "
       "against their rows");
 
-  constexpr size_t tile_rows = 4;
-  constexpr size_t tile_columns = inner == 3 ? 16 : 4;
+  constexpr size_t tile_rows = kind == Tile::Outer ? 32 : 4;
+  constexpr size_t tile_columns = kind == Tile::Outer ? 32
+      : kind == Tile::Scaled                          ? 16
+                                                      : 4;
   constexpr Span rows{0, n - n % tile_rows, tile_rows};
   constexpr Span rows_left{rows.count, n % tile_rows, n % tile_rows};
   constexpr Span columns{0, m - m % tile_columns, tile_columns};
   constexpr Span columns_left{
       columns.count, m % tile_columns, m % tile_columns};
 
-  walk_tiles<inner, rows, columns>(c_space, a_space, b_space);
-  walk_tiles<inner, rows, columns_left>(c_space, a_space, b_space);
-  walk_tiles<inner, rows_left, columns>(c_space, a_space, b_space);
-  walk_tiles<inner, rows_left, columns_left>(c_space, a_space, b_space);
+  walk_tiles<kind, rows, columns>(c_space, a_space, b_space);
+  walk_tiles<kind, rows, columns_left>(c_space, a_space, b_space);
+  walk_tiles<kind, rows_left, columns>(c_space, a_space, b_space);
+  walk_tiles<kind, rows_left, columns_left>(c_space, a_space, b_space);
 }
 } // namespace
 

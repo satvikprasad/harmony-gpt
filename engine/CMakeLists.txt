@@ -31,4 +31,23 @@ if(HARMONY_PROFILE)
   target_compile_definitions(harmony_engine PUBLIC HARMONY_PROFILE)
 endif()
 
+# -DHARMONY_SME=ON runs large matrix products whose operands are read in
+# order on the matrix unit (Arm's scalable matrix extension). It is on by
+# default where the machine doing the build has one.
+set(harmony_has_sme OFF)
+if(APPLE)
+  execute_process(
+    COMMAND sysctl -n hw.optional.arm.FEAT_SME
+    OUTPUT_VARIABLE harmony_sme_reported
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    ERROR_QUIET)
+  if(harmony_sme_reported STREQUAL "1")
+    set(harmony_has_sme ON)
+  endif()
+endif()
+option(HARMONY_SME "Use the matrix unit for matrix products" ${harmony_has_sme})
+if(HARMONY_SME)
+  target_compile_definitions(harmony_engine PUBLIC HARMONY_SME)
+endif()
+
 add_subdirectory(tests)
