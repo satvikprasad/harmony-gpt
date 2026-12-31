@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cmath>
@@ -44,6 +45,17 @@ using namespace harmony;
  * With `resume` as the fifth argument, training starts from the weights
  * already in the run folder.
  *
+ * usage: harmony-gpt sweep [steps] [sweep folder] [learning rates]
+ *                          [weight decays] [corpus file]
+ *
+ * Trains one model for every pairing of a learning rate with a weight decay,
+ * each given as a list such as 0.0003,0.001,0.003. The defaults are 100000
+ * steps, the folder sweep/, those three rates and the decays 0.01,0.1. Every
+ * run starts from the same weights and sees the same batches. The sweep
+ * folder gets a folder per run, such as lr0.001-wd0.01/, and results.csv
+ * with a line for every run that has ended. Running the same sweep again
+ * skips those runs.
+ *
  * usage: harmony-gpt sample [run folder] [out folder] [seed] [temperature]
  *
  * Writes music with the weights in the run folder, run/ by default. The
@@ -78,7 +90,6 @@ constexpr int32_t no_voice = 3;
 constexpr uint32_t excerpt_steps = 64; // always more than `context` tokens
 constexpr int warmup_steps = 100;
 constexpr float max_grad_norm = 1.0f;
-constexpr int report_every = 10;
 constexpr int validate_every = 100;
 constexpr int validation_batches = 4;
 
@@ -351,10 +362,327 @@ int sample(
 
   return 0;
 }
+struct Run {
+  int steps = 2000;
+  float peak_lr = 1e-3f;
+  float weight_decay = 0.01f;
+  std::filesystem::path folder = "run";
+  bool resume = false;
+  int report_every = 10; // steps between lines printed
+};
+
+struct Outcome {
+  bool ok = false;
+  float best = 0.0f; // lowest held-out loss
+  int best_step = 0;
+  float last_loss = 0.0f; // training loss, mean of the last steps reported
+  double seconds = 0.0;
+};
+
+// trains one model from scratch, or from the weights in the run's folder
+Outcome train(Run const& run, Corpus const& corpus) {
+  std::error_code failed;
+  std::filesystem::create_directories(run.folder, failed);
+  std::string const csv_path = (run.folder / "loss.csv").string();
+  std::string const weights_path = (run.folder / "weights.bin").string();
+
+  std::printf(
+      "run:   %d steps, peak learning rate %g, weight decay %g, into %s\n",
+      run.steps,
+      static_cast<double>(run.peak_lr),
+      static_cast<double>(run.weight_decay),
+      run.folder.string().c_str());
+
+  audio::Tuning const tuning = audio::fine_grid();
+  Arena const arena = alloc(memory_plan);
+  fill_leaves(arena, model, memory_plan, 1);
+
+  if (run.resume && !load_weights(arena, memory_plan, weights_path.c_str())) {
+    std::fprintf(stderr, "cannot resume from %s\n", weights_path.c_str());
+    dealloc(arena, memory_plan);
+    return {};
+  }
+
+  std::FILE* const csv = std::fopen(csv_path.c_str(), "w");
+  if (csv == nullptr) {
+    std::fprintf(stderr, "cannot write %s\n", csv_path.c_str());
+    dealloc(arena, memory_plan);
+    return {};
+  }
+  std::fprintf(csv, "step,loss,held_out_loss\n");
+
+  std::mt19937_64 rng{7};
+  auto const started = std::chrono::steady_clock::now();
+  float running_loss = 0.0f;
+  int running_steps = 0;
+  Outcome outcome{.ok = true};
+  outcome.best = held_out_loss(arena, corpus.held_out, tuning);
+  std::printf(
+      "step %6d  held-out loss %.4f\n", 0, static_cast<double>(outcome.best));
+
+  for (int step = 1; step <= run.steps; ++step) {
+    write_batch(arena, rng, corpus.train, tuning);
+
+    execute_forward<model, memory_plan>(arena);
+    float const loss = at<loss_i>(arena)();
+    running_loss += loss;
+    ++running_steps;
+
+    zero_grads(arena, memory_plan);
+    execute_backward<model, memory_plan>(arena);
+    clip_grads<model, memory_plan>(arena, max_grad_norm);
+    adamw_step<model, memory_plan>(
+        arena,
+        AdamW{
+            .lr = learning_rate(run.peak_lr, step, run.steps),
+            .weight_decay = run.weight_decay},
+        step);
+
+    bool const validate = step % validate_every == 0 || step == run.steps;
+    float const held_out =
+        validate ? held_out_loss(arena, corpus.held_out, tuning) : 0.0f;
+
+    if (validate) {
+      std::fprintf(
+          csv,
+          "%d,%.6f,%.6f\n",
+          step,
+          static_cast<double>(loss),
+          static_cast<double>(held_out));
+
+      if (held_out < outcome.best) {
+        outcome.best = held_out;
+        outcome.best_step = step;
+        save_weights(arena, memory_plan, weights_path.c_str());
+      }
+    } else {
+      std::fprintf(csv, "%d,%.6f,\n", step, static_cast<double>(loss));
+    }
+
+    if (step % run.report_every == 0 || step == run.steps) {
+      std::chrono::duration<double> const elapsed =
+          std::chrono::steady_clock::now() - started;
+      outcome.last_loss = running_loss / static_cast<float>(running_steps);
+
+      std::printf(
+          "step %6d  loss %.4f  %6.0fs  %5.2fs a step",
+          step,
+          static_cast<double>(outcome.last_loss),
+          elapsed.count(),
+          elapsed.count() / step);
+      running_loss = 0.0f;
+      running_steps = 0;
+
+      if (validate) {
+        std::printf(
+            "  held-out loss %.4f, best %.4f at step %d",
+            static_cast<double>(held_out),
+            static_cast<double>(outcome.best),
+            outcome.best_step);
+      }
+
+      std::printf("\n");
+      std::fflush(stdout);
+      std::fflush(csv);
+    }
+  }
+
+  std::fclose(csv);
+  if (profiling) {
+    print_profile<model>(stdout);
+  }
+
+  outcome.seconds =
+      std::chrono::duration<double>(std::chrono::steady_clock::now() - started)
+          .count();
+  dealloc(arena, memory_plan);
+
+  return outcome;
+}
+
+// the numbers in a list such as "0.0003,0.001,0.003"
+std::vector<float> numbers(std::string_view list) {
+  std::vector<float> values;
+
+  while (!list.empty()) {
+    size_t const comma = list.find(',');
+    std::string const item{list.substr(0, comma)};
+    if (!item.empty()) {
+      values.push_back(static_cast<float>(std::atof(item.c_str())));
+    }
+    list = comma == std::string_view::npos ? "" : list.substr(comma + 1);
+  }
+
+  return values;
+}
+
+/*
+ * Trains one model for every pairing of a learning rate with a weight decay,
+ * one after another, each from the same start and on the same batches. Each
+ * run gets a folder of its own inside the sweep's, and a line in the
+ * sweep's results.csv when it ends. A run that already has its line is
+ * skipped, so a sweep that was stopped carries on where it was.
+ */
+int sweep(
+    int steps,
+    std::filesystem::path const& folder,
+    std::vector<float> const& rates,
+    std::vector<float> const& decays,
+    Corpus const& corpus) {
+  struct Result {
+    std::string name;
+    float rate;
+    float decay;
+    float best;
+    int best_step;
+    float last_loss;
+    double seconds;
+  };
+
+  if (rates.empty() || decays.empty()) {
+    std::fprintf(stderr, "a sweep needs a learning rate and a weight decay\n");
+    return 1;
+  }
+
+  std::error_code failed;
+  std::filesystem::create_directories(folder, failed);
+  std::string const results_path = (folder / "results.csv").string();
+  char const* const columns =
+      "run,learning_rate,weight_decay,best_held_out_loss,best_step,"
+      "last_loss,seconds\n";
+
+  std::vector<Result> results;
+  if (std::FILE* const before = std::fopen(results_path.c_str(), "r")) {
+    char line[512];
+    while (std::fgets(line, sizeof line, before) != nullptr) {
+      char name[256];
+      Result r{};
+      if (std::sscanf(
+              line,
+              "%255[^,],%f,%f,%f,%d,%f,%lf",
+              name,
+              &r.rate,
+              &r.decay,
+              &r.best,
+              &r.best_step,
+              &r.last_loss,
+              &r.seconds) == 7) {
+        r.name = name;
+        results.push_back(r);
+      }
+    }
+    std::fclose(before);
+  } else if (std::FILE* const fresh = std::fopen(results_path.c_str(), "w")) {
+    std::fputs(columns, fresh);
+    std::fclose(fresh);
+  }
+
+  size_t const runs = rates.size() * decays.size();
+  size_t at_run = 0;
+
+  for (float const rate : rates) {
+    for (float const decay : decays) {
+      ++at_run;
+
+      char name[64];
+      std::snprintf(
+          name,
+          sizeof name,
+          "lr%g-wd%g",
+          static_cast<double>(rate),
+          static_cast<double>(decay));
+
+      bool done = false;
+      for (Result const& r : results) {
+        done = done || r.name == name;
+      }
+
+      std::printf("\nsweep: run %zu of %zu, %s", at_run, runs, name);
+      if (done) {
+        std::printf(", already in %s\n", results_path.c_str());
+        continue;
+      }
+      std::printf("\n");
+
+      Outcome const outcome = train(
+          Run{.steps = steps,
+              .peak_lr = rate,
+              .weight_decay = decay,
+              .folder = folder / name,
+              .report_every = 1000},
+          corpus);
+      if (!outcome.ok) {
+        return 1;
+      }
+
+      Result const r{
+          name,
+          rate,
+          decay,
+          outcome.best,
+          outcome.best_step,
+          outcome.last_loss,
+          outcome.seconds};
+      results.push_back(r);
+
+      if (std::FILE* const out = std::fopen(results_path.c_str(), "a")) {
+        std::fprintf(
+            out,
+            "%s,%g,%g,%.6f,%d,%.6f,%.0f\n",
+            r.name.c_str(),
+            static_cast<double>(r.rate),
+            static_cast<double>(r.decay),
+            static_cast<double>(r.best),
+            r.best_step,
+            static_cast<double>(r.last_loss),
+            r.seconds);
+        std::fclose(out);
+      }
+    }
+  }
+
+  std::sort(
+      results.begin(), results.end(), [](Result const& x, Result const& y) {
+        return x.best < y.best;
+      });
+
+  std::printf(
+      "\nsweep: %zu runs, lowest held-out loss first\n"
+      "%-18s %10s %10s %10s %10s %8s\n",
+      results.size(),
+      "run",
+      "held out",
+      "at step",
+      "training",
+      "gap",
+      "minutes");
+  for (Result const& r : results) {
+    std::printf(
+        "%-18s %10.4f %10d %10.4f %10.4f %8.0f\n",
+        r.name.c_str(),
+        static_cast<double>(r.best),
+        r.best_step,
+        static_cast<double>(r.last_loss),
+        static_cast<double>(r.best - r.last_loss),
+        r.seconds / 60.0);
+  }
+  if (!results.empty()) {
+    std::printf(
+        "\nthe best weights are in %s\n"
+        "plot every run with\n"
+        "  uv run scripts/plot_loss.py %s/*/loss.csv\n",
+        (folder / results.front().name / "weights.bin").string().c_str(),
+        folder.string().c_str());
+  }
+
+  return 0;
+}
 } // namespace
 
 int main(int argc, char** argv) {
-  if (argc > 1 && std::string_view{argv[1]} == "sample") {
+  std::string_view const command = argc > 1 ? argv[1] : "";
+
+  if (command == "sample") {
     return sample(
         argc > 2 ? argv[2] : "run",
         argc > 3 ? argv[3] : "samples",
@@ -362,12 +690,10 @@ int main(int argc, char** argv) {
         argc > 5 ? static_cast<float>(std::atof(argv[5])) : 1.0f);
   }
 
-  int const steps = argc > 1 ? std::atoi(argv[1]) : 2000;
-  float const peak_lr =
-      argc > 2 ? static_cast<float>(std::atof(argv[2])) : 1e-3f;
-  std::filesystem::path const folder = argc > 3 ? argv[3] : "run";
-  char const* const corpus_path = argc > 4 ? argv[4] : "data/chorales.txt";
-  bool const resume = argc > 5 && std::string_view{argv[5]} == "resume";
+  bool const sweeping = command == "sweep";
+  char const* const corpus_path = sweeping
+      ? (argc > 6 ? argv[6] : "data/chorales.txt")
+      : (argc > 4 ? argv[4] : "data/chorales.txt");
 
   Corpus const corpus = split(audio::load_corpus(corpus_path));
   if (corpus.train.empty() || corpus.held_out.empty()) {
@@ -379,11 +705,6 @@ int main(int argc, char** argv) {
         corpus_path);
     return 1;
   }
-
-  std::error_code failed;
-  std::filesystem::create_directories(folder, failed);
-  std::string const csv_path = (folder / "loss.csv").string();
-  std::string const weights_path = (folder / "weights.bin").string();
 
   size_t bytes = 0;
   for (size_t i = 0; i < region_count; ++i) {
@@ -397,8 +718,7 @@ int main(int argc, char** argv) {
       "model: %zu blocks, width %u, context %u, vocabulary %u: %zu parameters "
       "in %zu nodes, %.0f MB\n"
       "data:  %zu chorales to train on, %zu held out; batches of %u excerpts\n"
-      "run:   %d steps, peak learning rate %g, into %s\n"
-      "a model that guesses evenly has a loss of %.3f\n\n",
+      "a model that guesses evenly has a loss of %.3f\n",
       blocks,
       width,
       context,
@@ -409,108 +729,37 @@ int main(int argc, char** argv) {
       corpus.train.size(),
       corpus.held_out.size(),
       batch,
-      steps,
-      static_cast<double>(peak_lr),
-      folder.string().c_str(),
       std::log(static_cast<double>(vocab)));
 
-  audio::Tuning const tuning = audio::fine_grid();
-  Arena const arena = alloc(memory_plan);
-  fill_leaves(arena, model, memory_plan, 1);
+  if (sweeping) {
+    return sweep(
+        argc > 2 ? std::atoi(argv[2]) : 100'000,
+        argc > 3 ? argv[3] : "sweep",
+        numbers(argc > 4 ? argv[4] : "0.0003,0.001,0.003"),
+        numbers(argc > 5 ? argv[5] : "0.01,0.1"),
+        corpus);
+  }
 
-  if (resume && !load_weights(arena, memory_plan, weights_path.c_str())) {
-    std::fprintf(stderr, "cannot resume from %s\n", weights_path.c_str());
+  Run const run{
+      .steps = argc > 1 ? std::atoi(argv[1]) : 2000,
+      .peak_lr = argc > 2 ? static_cast<float>(std::atof(argv[2])) : 1e-3f,
+      .folder = argc > 3 ? argv[3] : "run",
+      .resume = argc > 5 && std::string_view{argv[5]} == "resume"};
+
+  Outcome const outcome = train(run, corpus);
+  if (!outcome.ok) {
     return 1;
   }
 
-  std::FILE* const csv = std::fopen(csv_path.c_str(), "w");
-  if (csv == nullptr) {
-    std::fprintf(stderr, "cannot write %s\n", csv_path.c_str());
-    return 1;
-  }
-  std::fprintf(csv, "step,loss,held_out_loss\n");
-
-  std::mt19937_64 rng{7};
-  auto const started = std::chrono::steady_clock::now();
-  float running_loss = 0.0f;
-  float best = held_out_loss(arena, corpus.held_out, tuning);
-  std::printf("step %6d  held-out loss %.4f\n", 0, static_cast<double>(best));
-
-  for (int step = 1; step <= steps; ++step) {
-    write_batch(arena, rng, corpus.train, tuning);
-
-    execute_forward<model, memory_plan>(arena);
-    float const loss = at<loss_i>(arena)();
-    running_loss += loss;
-
-    zero_grads(arena, memory_plan);
-    execute_backward<model, memory_plan>(arena);
-    clip_grads<model, memory_plan>(arena, max_grad_norm);
-    adamw_step<model, memory_plan>(
-        arena, AdamW{.lr = learning_rate(peak_lr, step, steps)}, step);
-
-    bool const validate = step % validate_every == 0 || step == steps;
-    float const held_out =
-        validate ? held_out_loss(arena, corpus.held_out, tuning) : 0.0f;
-
-    if (validate) {
-      std::fprintf(
-          csv,
-          "%d,%.6f,%.6f\n",
-          step,
-          static_cast<double>(loss),
-          static_cast<double>(held_out));
-    } else {
-      std::fprintf(csv, "%d,%.6f,\n", step, static_cast<double>(loss));
-    }
-
-    if (step % report_every == 0 || validate) {
-      int const since =
-          step % report_every == 0 ? report_every : step % report_every;
-      std::chrono::duration<double> const elapsed =
-          std::chrono::steady_clock::now() - started;
-
-      std::printf(
-          "step %6d  loss %.4f  %6.0fs  %5.2fs a step",
-          step,
-          static_cast<double>(running_loss / static_cast<float>(since)),
-          elapsed.count(),
-          elapsed.count() / step);
-      running_loss = 0.0f;
-
-      if (validate) {
-        bool const improved = held_out < best;
-        if (improved) {
-          best = held_out;
-          save_weights(arena, memory_plan, weights_path.c_str());
-        }
-
-        std::printf(
-            "  held-out loss %.4f%s",
-            static_cast<double>(held_out),
-            improved ? ", saved" : "");
-      }
-
-      std::printf("\n");
-      std::fflush(stdout);
-      std::fflush(csv);
-    }
-  }
-
-  std::fclose(csv);
-  if (profiling) {
-    print_profile<model>(stdout);
-  }
   std::printf(
-      "\nbest held-out loss %.4f, weights in %s\n"
+      "\nbest held-out loss %.4f at step %d, weights in %s\n"
       "plot the losses with\n"
       "  uv run scripts/plot_loss.py %s --guess %.4f\n",
-      static_cast<double>(best),
-      weights_path.c_str(),
-      csv_path.c_str(),
+      static_cast<double>(outcome.best),
+      outcome.best_step,
+      (run.folder / "weights.bin").string().c_str(),
+      (run.folder / "loss.csv").string().c_str(),
       std::log(static_cast<double>(vocab)));
-
-  dealloc(arena, memory_plan);
 
   return 0;
 }
